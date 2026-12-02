@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import {
   Plus, Trash2, Copy, ArrowUp, ArrowDown, Eye, Check, X,
-  AlignLeft, CheckSquare, CircleDot, ListFilter, Star, AlertCircle
+  AlignLeft, CheckSquare, CircleDot, ListFilter, Star, AlertCircle, Square
 } from 'lucide-react';
 import CampaignPreviewModal from './CampaignPreviewModal';
 
@@ -98,12 +98,20 @@ export default function CampaignFormBuilder({
   // Update specific question field
   const handleQuestionFieldChange = (index, field, value) => {
     const updated = [...questions];
-    const current = { ...updated[index], [field]: value };
+    const prevQuestion = updated[index] || {};
+    const current = { ...prevQuestion, [field]: value };
 
-    // If question type changes, initialize default options if required
+    // If question type changes, refresh default options when the previous type's defaults were untouched (or < 2 options)
     if (field === 'questionType') {
+      const prevType = prevQuestion.questionType || 'TEXT';
+      const prevOpts = Array.isArray(prevQuestion.options) ? prevQuestion.options : [];
+      const prevDefaults = DEFAULT_OPTIONS[prevType] || [];
+      const isUsingPrevDefaults =
+        prevOpts.length === prevDefaults.length &&
+        prevOpts.every((opt, i) => String(opt || '').trim() === prevDefaults[i]);
+
       if (['RADIO', 'CHECKBOX', 'DROPDOWN'].includes(value)) {
-        if (!current.options || current.options.length < 2) {
+        if (prevOpts.length < 2 || isUsingPrevDefaults) {
           current.options = DEFAULT_OPTIONS[value] ? [...DEFAULT_OPTIONS[value]] : ['Option 1', 'Option 2'];
         }
       }
@@ -379,8 +387,15 @@ export default function CampaignFormBuilder({
               {isOptionBased && (
                 <div style={{ background: 'var(--bg-secondary)', padding: '0.85rem', borderRadius: '7px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
-                    <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      Configured Answer Options (Minimum 2):
+                    <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                      {qType === 'RADIO' && <CircleDot size={13} />}
+                      {qType === 'CHECKBOX' && <CheckSquare size={13} />}
+                      {qType === 'DROPDOWN' && <ListFilter size={13} />}
+                      {qType === 'RADIO'
+                        ? 'Radio Button Options — Single Choice (Minimum 2):'
+                        : qType === 'CHECKBOX'
+                          ? 'Checkbox Options — Multiple Choice (Minimum 2):'
+                          : 'Dropdown Options — Single Selection (Minimum 2):'}
                     </span>
                     {!readOnly && !hasExistingSubmissions && (
                       <button
@@ -397,16 +412,28 @@ export default function CampaignFormBuilder({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
                     {options.map((opt, oIdx) => (
                       <div key={oIdx} style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', width: '16px' }}>
-                          {oIdx + 1}.
-                        </span>
+                        {qType === 'RADIO' ? (
+                          <CircleDot size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} title="Radio option" />
+                        ) : qType === 'CHECKBOX' ? (
+                          <Square size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} title="Checkbox option" />
+                        ) : (
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', width: '18px', fontWeight: 600, flexShrink: 0 }}>
+                            {oIdx + 1}.
+                          </span>
+                        )}
                         <input
                           type="text"
                           required
                           disabled={readOnly || hasExistingSubmissions}
                           className="dash-input"
                           style={{ padding: '0.35rem 0.6rem', fontSize: '0.82rem' }}
-                          placeholder={`Option ${oIdx + 1}`}
+                          placeholder={
+                            qType === 'RADIO'
+                              ? `Radio option ${oIdx + 1}`
+                              : qType === 'CHECKBOX'
+                                ? `Checkbox option ${oIdx + 1}`
+                                : `Dropdown option ${oIdx + 1}`
+                          }
                           value={opt}
                           onChange={e => handleUpdateOption(idx, oIdx, e.target.value)}
                         />

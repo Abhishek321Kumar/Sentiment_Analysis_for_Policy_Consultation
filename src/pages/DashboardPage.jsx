@@ -1,14 +1,14 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Building2, Users, FileText, Plus, LogOut, CheckCircle2,
-  AlertCircle, ShieldCheck, Copy, Check, Eye, Trash2, Edit3,
-  Moon, Sun, Send, X, Search, LayoutDashboard, UserCheck,
+  AlertCircle, ShieldCheck, Copy, Check, Eye, EyeOff, Trash2, Edit3,
+  Moon, Sun, Send, Mail, X, Search, LayoutDashboard, UserCheck,
   FolderKanban, User, ChevronLeft, ChevronRight, Upload,
   Download, Power, Activity, ArrowRight, Filter, Archive,
   CheckSquare, Square, RefreshCw, RotateCw, RotateCcw, Calendar,
-  AlertTriangle, Clock, TrendingUp, BarChart3, MessageSquare, Sparkles
+  AlertTriangle, Clock, TrendingUp, BarChart3, MessageSquare, Sparkles, Lock
 } from 'lucide-react';
 import api from '../services/api';
 import * as XLSX from 'xlsx';
@@ -16,10 +16,30 @@ import LocationFields from '../components/LocationFields';
 import CampaignWizard from '../components/campaign/CampaignWizard';
 import CampaignDetailsModal from '../components/campaign/CampaignDetailsModal';
 import MarkdownEditor from '../components/common/MarkdownEditor';
+import IstTimePicker from '../components/common/IstTimePicker';
+import DeliveryModeToggle from '../components/common/DeliveryModeToggle';
+import CampaignAnalysisSkeleton from '../components/campaign/CampaignAnalysisSkeleton';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import './DashboardPage.css';
 import { getOrgMonogram } from '../utils/monogram';
+import {
+  getTodayIstDateStr,
+  getNowIstTimeStr,
+  formatIstDatePart,
+  formatIstTimePart,
+  formatIstDateDisplay,
+  formatIstTimeDisplay,
+  parseIstToMs,
+  getIstMinuteFloorMs,
+} from '../utils/istDateTime';
+import {
+  evaluateBulkDepartments,
+  evaluateManualDepartment,
+  isDepartmentAllowedForRow,
+  normalizePrimaryDepartments,
+  resolveCanonicalDepartment,
+} from '../utils/departmentQuota';
 
 const PRESET_CATEGORIES = [
   'Employee',
@@ -32,6 +52,8 @@ const PRESET_CATEGORIES = [
   'Other',
 ];
 
+const DIRECTORY_SCROLL_ROW_THRESHOLD = 8;
+
 const SAMPLE_CSV_CONTENT = `Full Name,Email id,Alternate Email Address,Contact Number,Department,Designation,Employee / Stakeholder ID,Stakeholder Category
 Manjula Jain,manjula@ibm.in,,9981239128,Marketing,BDE,IBM0178,Employee
 Rahul Kulkarni,rahul.kulkarni@ibm.in,rahul.k.work@gmail.com,9845012303,Finance,Finance Analyst,IBM-EMP-1023,Employee
@@ -42,8 +64,29 @@ Kiran Shah,kiran.shah@ibm.in,,9845012307,Operations,Operations Manager,IBM-EMP-1
 Vikram Desai,vikram.desai@ibm.in,v.desai.alt@outlook.com,9845012309,Procurement,Vendor Relationship Manager,IBM-SUP-0012,Supplier
 Mihir Joshi,mihir.joshi@ibm.in,,9845012310,Learning and Development,Graduate Trainee,IBM-STU-0005,Student`;
 
-// Validation helper: If email references company name/brand, it must match official organisation domain
-export function validateOrgEmailDomain(email, orgDomain, orgName) {
+// Helper: Check if two domain base tokens are minor spelling variants or brand substrings
+function isCloseDomainBrand(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if ((a.includes(b) || b.includes(a)) && Math.min(a.length, b.length) >= 4) return true;
+  if (Math.abs(a.length - b.length) > 2) return false;
+  if (Math.max(a.length, b.length) < 4) return false;
+  const dp = Array.from({ length: a.length + 1 }, () => Array(b.length + 1).fill(0));
+  for (let i = 0; i <= a.length; i++) dp[i][0] = i;
+  for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[a.length][b.length] <= 2;
+}
+
+const EXTERNAL_STAKEHOLDER_CATEGORIES = new Set(['Customer', 'Supplier', 'External Partner', 'Other']);
+
+// Validation helper: enforces registered organisation domain on internal categories and rejects misspelled company domains
+export function validateOrgEmailDomain(email, orgDomain, orgName, category = '') {
   if (!email || !email.includes('@')) {
     return { valid: false, error: 'Enter a valid email address.' };
   }
@@ -58,27 +101,56 @@ export function validateOrgEmailDomain(email, orgDomain, orgName) {
     return { valid: true };
   }
 
-  const orgDomainBase = cleanOrgDomain.split('.')[0];
+  const isExactDomainMatch =
+    emailDomain === cleanOrgDomain || emailDomain.endsWith('.' + cleanOrgDomain);
+
+  if (isExactDomainMatch) {
+    return { valid: true };
+  }
+
+  const cleanCategory = (category || '').trim();
+  const isExternalCategory = !cleanCategory || EXTERNAL_STAKEHOLDER_CATEGORIES.has(cleanCategory);
+
+  // Internal stakeholder categories (Employee, Department Head, Faculty, Student, or custom internal roles)
+  // must strictly use the organisation's registered domain.
+  if (!isExternalCategory) {
+    return {
+      valid: false,
+      error: `Official work email for ${cleanCategory} must match your registered domain "@${cleanOrgDomain}" (got "@${emailDomain}").`,
+    };
+  }
+
+  const orgDomainParts = cleanOrgDomain.split('.');
+  const orgDomainBase = orgDomainParts[0];
+
   const orgNameTokens = (orgName || '')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(t => t.length >= 3 || (orgName && orgName.trim().length <= 3 && t.length >= 2));
 
   const brandKeys = Array.from(new Set([orgDomainBase, ...orgNameTokens].filter(Boolean)));
-  const emailDomainBase = emailDomain.split('.')[0];
-  let referencesCompany = false;
+  const emailDomainParts = emailDomain.split('.');
+  const emailDomainBase = emailDomainParts[0];
+  let referencesCompany = isCloseDomainBrand(emailDomainBase, orgDomainBase);
 
-  for (const key of brandKeys) {
-    if (emailDomainBase === key || emailDomain.startsWith(key + '.') || emailDomain.includes(key)) {
-      referencesCompany = true;
-      break;
+  if (!referencesCompany) {
+    for (const key of brandKeys) {
+      if (
+        emailDomainBase === key ||
+        emailDomain.startsWith(key + '.') ||
+        (key.length >= 4 && emailDomain.includes(key)) ||
+        isCloseDomainBrand(emailDomainBase, key)
+      ) {
+        referencesCompany = true;
+        break;
+      }
     }
   }
 
-  if (referencesCompany && emailDomain !== cleanOrgDomain) {
+  if (referencesCompany) {
     return {
       valid: false,
-      error: `Company email must follow the registered domain "@${cleanOrgDomain}". "@${emailDomain}" is not permitted.`
+      error: `Company email must follow the exact registered domain "@${cleanOrgDomain}". "@${emailDomain}" is not permitted.`,
     };
   }
 
@@ -86,7 +158,7 @@ export function validateOrgEmailDomain(email, orgDomain, orgName) {
 }
 
 // Smart CSV & Excel line parser handling quotes, tabs, semicolons, and resilient to arbitrary header names and missing headers
-function parseCsvText(csvString) {
+function parseCsvText(csvString, existingStakeholders = [], org = null) {
   if (!csvString || typeof csvString !== 'string') return [];
   const rawLines = csvString
     .split(/\r?\n/)
@@ -186,6 +258,14 @@ function parseCsvText(csvString) {
   }
 
   const parsed = [];
+  const existingEmailSet = new Set(
+    (existingStakeholders || []).map(s => (s.email || '').toLowerCase().trim()).filter(Boolean)
+  );
+  const existingEmpIdSet = new Set(
+    (existingStakeholders || []).map(s => (s.employee_id || '').toUpperCase().trim()).filter(Boolean)
+  );
+  const batchEmailSet = new Set();
+  const batchEmpIdSet = new Set();
 
   for (const line of dataLines) {
     const cols = splitLine(line);
@@ -259,24 +339,55 @@ function parseCsvText(csvString) {
     }
 
     // 5. Department, Designation, Category, EmpID, Notes
-    const department = (headerDeptIdx >= 0 ? cols[headerDeptIdx] : '') || cols[4] || 'General';
+    const rawDepartment = (headerDeptIdx >= 0 ? (cols[headerDeptIdx] || '').trim() : (cols[4] || '').trim()) || 'General';
+    const department = org ? (resolveCanonicalDepartment(rawDepartment, org).canonical || rawDepartment) : rawDepartment;
     const designation = (headerDesigIdx >= 0 ? cols[headerDesigIdx] : '') || cols[5] || 'Member';
     const employeeId = (headerEmpIdIdx >= 0 ? cols[headerEmpIdIdx] : '') || (cols[6]?.includes('EMP') || cols[6]?.includes('STU') || cols[6]?.includes('SUP') ? cols[6] : (cols[7]?.includes('EMP') || cols[7]?.includes('STU') || cols[7]?.includes('SUP') ? cols[7] : ''));
     const category = (headerCatIdx >= 0 ? cols[headerCatIdx] : '') || (cols[7] && !cols[7].includes('EMP') ? cols[7] : (cols[6] && !cols[6].includes('EMP') ? cols[6] : 'Employee'));
     const status = (headerStatusIdx >= 0 ? cols[headerStatusIdx] : '') || 'Active';
     const notes = (headerNotesIdx >= 0 ? cols[headerNotesIdx] : '') || '';
 
+    const cleanEmail = email.trim();
+    const emailLower = cleanEmail.toLowerCase();
+    const cleanEmpId = employeeId.trim();
+    const empIdUpper = cleanEmpId.toUpperCase();
+
+    let duplicateReason = '';
+    let duplicateType = null;
+    if (existingEmailSet.has(emailLower)) {
+      duplicateReason = 'Matches existing email in directory';
+      duplicateType = 'existing';
+    } else if (batchEmailSet.has(emailLower)) {
+      duplicateReason = 'Repeated email in uploaded file';
+      duplicateType = 'batch';
+    } else if (empIdUpper && existingEmpIdSet.has(empIdUpper)) {
+      duplicateReason = `Matches existing Stakeholder ID "${cleanEmpId}" in directory`;
+      duplicateType = 'existing';
+    } else if (empIdUpper && batchEmpIdSet.has(empIdUpper)) {
+      duplicateReason = `Repeated Stakeholder ID "${cleanEmpId}" in uploaded file`;
+      duplicateType = 'batch';
+    }
+
+    batchEmailSet.add(emailLower);
+    if (empIdUpper) batchEmpIdSet.add(empIdUpper);
+
     parsed.push({
       fullName: fullName.trim(),
-      email: email.trim(),
+      email: cleanEmail,
       alternateEmail: alternateEmail.trim(),
       contact: contact.trim(),
       department: department.trim(),
       designation: designation.trim(),
       category: category.trim(),
-      employeeId: employeeId.trim(),
+      employeeId: cleanEmpId,
       status: status.trim(),
       notes: notes.trim(),
+      duplicateType,
+      isExistingDuplicate: duplicateType === 'existing',
+      isBatchDuplicate: duplicateType === 'batch',
+      isDuplicate: Boolean(duplicateType),
+      isValid: !duplicateType,
+      duplicateReason,
     });
   }
 
@@ -287,7 +398,7 @@ const SAMPLE_MANAGER_CSV_CONTENT = `Full Name,Phone Number,Official Email,Depart
 Hasan Shek,9912812398,shekhasan@ibm.com,Marketing,Digital Marketing Lead
 Priya Nair,9000000001,priya.nair@ibm.com,Software,Software Development Manager`;
 
-function parseManagerCsvText(csvString) {
+function parseManagerCsvText(csvString, existingManagers = [], org = null) {
   if (!csvString || typeof csvString !== 'string') return [];
   const rawLines = csvString
     .split(/\r?\n/)
@@ -382,6 +493,10 @@ function parseManagerCsvText(csvString) {
   }
 
   const parsed = [];
+  const existingEmailSet = new Set(
+    (existingManagers || []).map(m => (m.email || '').toLowerCase().trim()).filter(Boolean)
+  );
+  const batchEmailSet = new Set();
 
   for (const line of dataLines) {
     const cols = splitLine(line);
@@ -445,12 +560,29 @@ function parseManagerCsvText(csvString) {
     const phone = contactRaw.replace(/\D/g, '');
 
     // 4. Resolve Department & Designation
-    const department = (headerDeptIdx >= 0 ? cols[headerDeptIdx] : '') || cols[2] || 'Operations';
+    const rawDepartment = (headerDeptIdx >= 0 ? (cols[headerDeptIdx] || '').trim() : (cols[2] || '').trim()) || 'Operations';
+    const department = org ? (resolveCanonicalDepartment(rawDepartment, org).canonical || rawDepartment) : rawDepartment;
     const designation = (headerDesigIdx >= 0 ? cols[headerDesigIdx] : '') || cols[3] || 'Campaign Manager';
 
+    const emailLower = email.trim().toLowerCase();
     const isValidPhone = /^[0-9]{10}$/.test(phone);
     const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-    const isValid = Boolean(fullName && isValidEmail && department && designation && isValidPhone);
+    const formatOk = Boolean(fullName && isValidEmail && department && designation && isValidPhone);
+
+    let duplicateType = null;
+    let duplicateReason = '';
+    if (formatOk) {
+      if (existingEmailSet.has(emailLower)) {
+        duplicateType = 'existing';
+        duplicateReason = 'Matches existing manager/invite';
+      } else if (batchEmailSet.has(emailLower)) {
+        duplicateType = 'batch';
+        duplicateReason = 'Repeated email in uploaded file';
+      }
+      batchEmailSet.add(emailLower);
+    }
+
+    const isValid = formatOk && !duplicateType;
 
     parsed.push({
       fullName: fullName.trim(),
@@ -459,13 +591,17 @@ function parseManagerCsvText(csvString) {
       designation: designation.trim(),
       phone,
       contactRaw,
+      formatOk,
+      duplicateType,
+      isExistingDuplicate: formatOk && duplicateType === 'existing',
+      isBatchDuplicate: formatOk && duplicateType === 'batch',
       isValid,
       validationError: !fullName ? 'Missing name'
         : !isValidEmail ? 'Invalid email'
         : !department ? 'Missing department'
         : !designation ? 'Missing designation'
         : !isValidPhone ? 'Phone must be 10 digits'
-        : ''
+        : duplicateReason
     });
   }
 
@@ -473,14 +609,37 @@ function parseManagerCsvText(csvString) {
 }
 
 export default function DashboardPage() {
-  const { user, logout, isAdmin, isManager, updateUser } = useAuth();
+  const { user, logout, login, isAdmin, isManager, updateUser } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
-  // Sidebar collapse & active view
+  // Sidebar collapse & URL-synced active view (keeps browser Back/Forward inside dashboard without logging out)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   // Strict role separation: Administrators and Campaign Managers operate in dedicated portals
   const portalMode = isAdmin ? 'ADMIN' : 'MANAGER';
-  const [activeView, setActiveView] = useState('dashboard');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const VALID_VIEWS = [
+    'dashboard',
+    'managers',
+    'stakeholders',
+    'all_campaigns',
+    'my_campaigns',
+    'create_campaign',
+    'analysis',
+    'profile',
+    'personal_profile',
+  ];
+  const rawView = searchParams.get('view') || 'dashboard';
+  const activeView = VALID_VIEWS.includes(rawView) ? rawView : 'dashboard';
+  const setActiveView = useCallback(
+    nextView => {
+      if (!nextView || nextView === 'dashboard') {
+        setSearchParams({});
+      } else {
+        setSearchParams({ view: nextView });
+      }
+    },
+    [setSearchParams]
+  );
 
   // ── Core Data States ──
   const [stats, setStats] = useState({
@@ -502,20 +661,31 @@ export default function DashboardPage() {
   const [managerSentiment, setManagerSentiment] = useState({ positive: 0, neutral: 0, negative: 0 });
   const [managerRecentFeedback, setManagerRecentFeedback] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
+  const [selectedAnalysisCampaignId, setSelectedAnalysisCampaignId] = useState(null);
+  const [analysisTrigger, setAnalysisTrigger] = useState(null);
   const [deletedCampaigns, setDeletedCampaigns] = useState([]);
   const [loadingCampaigns, setLoadingCampaigns] = useState(true);
 
   // In-Progress Consultation Draft State (auto-saved in localStorage)
   const [localDraftInfo, setLocalDraftInfo] = useState(null);
+  const wizardApiRef = useRef(null);
+  const [deletingShId, setDeletingShId] = useState(null);
 
   const checkLocalDraft = () => {
     try {
       const raw = localStorage.getItem('potentpolicy_wizard_draft_new');
       if (raw) {
         const parsed = JSON.parse(raw);
-        const hasContent = Boolean(
+        const sameOrg = !user?.organisationId || !parsed.ownerOrgId || parsed.ownerOrgId === user.organisationId;
+        const sameUser = !user?.id || !parsed.ownerUserId || parsed.ownerUserId === user.id;
+        const hasContent = sameOrg && sameUser && Boolean(
           (parsed.title && parsed.title.trim()) ||
           (parsed.description && parsed.description.trim()) ||
+          (parsed.objectives && parsed.objectives.trim()) ||
+          (parsed.additionalInstructions && parsed.additionalInstructions.trim()) ||
+          parsed.openingDate ||
+          parsed.closingDate ||
+          (Array.isArray(parsed.selectedStakeholderIds) && parsed.selectedStakeholderIds.length > 0) ||
           (Array.isArray(parsed.questions) && parsed.questions.some(q => q.questionText && q.questionText.trim()))
         );
         if (hasContent) {
@@ -524,6 +694,7 @@ export default function DashboardPage() {
             savedAt: parsed.savedAt || 'recently',
             questionCount: Array.isArray(parsed.questions) ? parsed.questions.length : 1,
             stakeholderCount: Array.isArray(parsed.selectedStakeholderIds) ? parsed.selectedStakeholderIds.length : 0,
+            rawPayload: parsed,
           });
           return;
         }
@@ -550,6 +721,10 @@ export default function DashboardPage() {
   const [shDesigFilter, setShDesigFilter] = useState('ALL');
   const [shCatFilter, setShCatFilter] = useState('ALL');
   const [shStatusFilter, setShStatusFilter] = useState('ALL');
+  const [selectedShIds, setSelectedShIds] = useState([]);
+  const [selectedManagerKeys, setSelectedManagerKeys] = useState([]);
+  const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState(null); // { entity: 'stakeholders'|'managers', mode: 'selected'|'all', count: number }
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   // Campaigns View Filters
   const [campaignSubTab, setCampaignSubTab] = useState('active'); // 'active' | 'deleted'
@@ -592,6 +767,8 @@ export default function DashboardPage() {
   const [managerCsvPreviewRows, setManagerCsvPreviewRows] = useState([]);
   const [managerUploadedFileName, setManagerUploadedFileName] = useState('');
   const [importingManagerCsv, setImportingManagerCsv] = useState(false);
+  const managerFileInputRef = useRef(null);
+  const stakeholderFileInputRef = useRef(null);
 
   const [showEditManagerModal, setShowEditManagerModal] = useState(false);
   const [editingManager, setEditingManager] = useState(null);
@@ -619,6 +796,11 @@ export default function DashboardPage() {
     notes: '',
   });
   const [stakeholderFormErrors, setStakeholderFormErrors] = useState({});
+  const [savingStakeholder, setSavingStakeholder] = useState(false);
+  const [updatingDeliveryId, setUpdatingDeliveryId] = useState(null);
+  const [bulkUpdatingDelivery, setBulkUpdatingDelivery] = useState(false);
+  const [sendingInviteId, setSendingInviteId] = useState(null);
+  const [sendingBulkInvites, setSendingBulkInvites] = useState(false);
 
   // Bulk CSV Import Modal
   const [showBulkCsvModal, setShowBulkCsvModal] = useState(false);
@@ -626,6 +808,7 @@ export default function DashboardPage() {
   const [csvPreviewRows, setCsvPreviewRows] = useState([]);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [importingCsv, setImportingCsv] = useState(false);
+  const [bulkDupPrompt, setBulkDupPrompt] = useState(null);
 
   // Edit Campaign Modal
   const [showEditCampaignModal, setShowEditCampaignModal] = useState(false);
@@ -646,11 +829,22 @@ export default function DashboardPage() {
   const [showDeleteCampaignModal, setShowDeleteCampaignModal] = useState(false);
   const [deletingCampaign, setDeletingCampaign] = useState(null);
   const [deletionReason, setDeletionReason] = useState('');
+  const [sendingDeletionRequest, setSendingDeletionRequest] = useState(false);
 
-  // Revert Deleted Campaign to Draft Modal (Administrator Only)
+  // Revert / Restart Campaign to Draft state
   const [revertingCampaign, setRevertingCampaign] = useState(null);
   const [showRevertModal, setShowRevertModal] = useState(false);
-  const [revertingLoading, setRevertingLoading] = useState(false);
+  const [revertingMode, setRevertingMode] = useState(null); // null | 'clear' | 'keep'
+  const [revertingCampaignId, setRevertingCampaignId] = useState(null);
+
+  // Multi-manager visibility & Unified Campaign Access / Ownership Control
+  const [campaignScopeFilter, setCampaignScopeFilter] = useState('MINE'); // 'MINE' | 'OTHERS' | 'ALL'
+  const [showPermModal, setShowPermModal] = useState(false);
+  const [permCampaign, setPermCampaign] = useState(null);
+  const [accessOwnerId, setAccessOwnerId] = useState('');
+  const [accessReason, setAccessReason] = useState('');
+  const [permManagerIds, setPermManagerIds] = useState([]);
+  const [savingPerms, setSavingPerms] = useState(false);
 
   // Permanent Delete Campaign Modal (Administrator Only)
   const [showPermanentDeleteModal, setShowPermanentDeleteModal] = useState(false);
@@ -662,6 +856,7 @@ export default function DashboardPage() {
   const [responsesData, setResponsesData] = useState(null);
   const [loadingResponses, setLoadingResponses] = useState(false);
   const [responsesPage, setResponsesPage] = useState(1);
+  const [responsesPageSize, setResponsesPageSize] = useState(15);
   const [responsesViewMode, setResponsesViewMode] = useState('by_question'); // 'by_question' | 'by_stakeholder' | 'table'
   const [responsesFilterQ, setResponsesFilterQ] = useState('all');
   const [responsesSearchText, setResponsesSearchText] = useState('');
@@ -670,22 +865,67 @@ export default function DashboardPage() {
   const [showDeleteAllResponsesModal, setShowDeleteAllResponsesModal] = useState(false);
   const [deleteAllResponsesLoading, setDeleteAllResponsesLoading] = useState(false);
 
-  // Unsaved Wizard Navigation Guard
+  // Unsaved Wizard & Profile Navigation Guard
   const [pendingNav, setPendingNav] = useState(null);
   const [showNavWarningModal, setShowNavWarningModal] = useState(false);
+  const [profileNavWarning, setProfileNavWarning] = useState(null);
 
   // Profile Form State
   const [profileForm, setProfileForm] = useState({
     firstName: user?.firstName || '',
     lastName: user?.lastName || '',
+    email: user?.email || '',
     department: user?.department || '',
     designation: user?.designation || '',
     phone: user?.phone || '',
   });
   const [savingProfile, setSavingProfile] = useState(false);
 
+  // Admin Email Change OTP Verification Modal State
+  const [showEmailOtpModal, setShowEmailOtpModal] = useState(false);
+  const [pendingNewEmail, setPendingNewEmail] = useState('');
+  const [emailOtpCode, setEmailOtpCode] = useState('');
+  const [emailOtpError, setEmailOtpError] = useState('');
+  const [verifyingEmailOtp, setVerifyingEmailOtp] = useState(false);
+  const [emailOtpCooldown, setEmailOtpCooldown] = useState(0);
+
+  // Change Password Modal State (Admin & Campaign Manager)
+  const [showChangePwdModal, setShowChangePwdModal] = useState(false);
+  const [changePwdForm, setChangePwdForm] = useState({ newPassword: '', confirmPassword: '' });
+  const [showChangeNewPwd, setShowChangeNewPwd] = useState(false);
+  const [showChangeConfirmPwd, setShowChangeConfirmPwd] = useState(false);
+  const [changePwdError, setChangePwdError] = useState('');
+  const [changePwdSuccess, setChangePwdSuccess] = useState('');
+  const [changingPwd, setChangingPwd] = useState(false);
+
+  // Delete Account Modal State (Admin 3-option flow & Manager 1-click flow)
+  const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+  const [deleteAccountMode, setDeleteAccountMode] = useState(null); // null | 'transfer_manager' | 'new_admin' | 'delete_org'
+  const [transferManagerId, setTransferManagerId] = useState('');
+  const [newAdminForm, setNewAdminForm] = useState({
+    firstName: '',
+    lastName: '',
+    email: '',
+    phone: '',
+    department: '',
+    designation: '',
+  });
+  const [pendingAdminTransfer, setPendingAdminTransfer] = useState(null);
+  const [deleteAccountLoading, setDeleteAccountLoading] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState('');
+  const [transferSuccessState, setTransferSuccessState] = useState(null);
+  const [logoutCountdown, setLogoutCountdown] = useState(null);
+  const suppressFocusRefreshRef = useRef(false);
+
   // Organisation Profile State (Admin view & edit)
   const [orgProfile, setOrgProfile] = useState(null);
+  const configuredDepartments = useMemo(() => {
+    const raw =
+      orgProfile?.primaryDepartments && orgProfile.primaryDepartments.length > 0
+        ? orgProfile.primaryDepartments
+        : user?.primaryDepartments || [];
+    return normalizePrimaryDepartments(raw);
+  }, [orgProfile?.primaryDepartments, user?.primaryDepartments]);
   const [orgForm, setOrgForm] = useState({
     name: user?.orgName || '',
     displayName: user?.displayName || '',
@@ -706,14 +946,119 @@ export default function DashboardPage() {
     size: user?.size || 'Medium (51–250 employees)',
     employeeCount: user?.employeeCount || '',
     departmentCount: user?.departmentCount || '',
+    primaryDepartmentCount:
+      Array.isArray(user?.primaryDepartments) && user.primaryDepartments.length > 0
+        ? user.primaryDepartments.length
+        : (user?.primaryDepartmentCount || 0),
     branchCount: user?.branchCount || '',
-    primaryDepartments: [],
+    primaryDepartments: Array.isArray(user?.primaryDepartments) ? user.primaryDepartments : [],
     organisationStructure: user?.organisationStructure || 'Centralised',
   });
   const [customOrgDept, setCustomOrgDept] = useState('');
   const [savingOrgProfile, setSavingOrgProfile] = useState(false);
   const [isEditingOrg, setIsEditingOrg] = useState(false);
   const [isEditingPersonal, setIsEditingPersonal] = useState(false);
+  const isEditingOrgRef = useRef(false);
+  const isEditingPersonalRef = useRef(false);
+
+  const buildProfileFormFromUser = u => ({
+    firstName: u?.firstName || '',
+    lastName: u?.lastName || '',
+    email: u?.email || '',
+    department: resolveCanonicalDepartment(u?.department || '', orgProfile || u || {}).canonical || '',
+    designation: u?.designation || '',
+    phone: u?.phone || '',
+  });
+
+  const buildOrgFormFromProfile = o => ({
+    name: o?.name || '',
+    displayName: o?.displayName || '',
+    orgType: o?.orgType || 'Private Company',
+    industry: o?.industry || 'Information Technology',
+    website: o?.website || '',
+    logoUrl: o?.logoUrl || '',
+    description: o?.description || '',
+    yearEstablished: o?.yearEstablished || '',
+    domain: o?.domain || '',
+    country: o?.country || '',
+    state: o?.state || '',
+    city: o?.city || '',
+    registeredAddress: o?.registeredAddress || '',
+    postalCode: o?.postalCode || '',
+    contactEmail: o?.contactEmail || '',
+    contactNumber: o?.contactNumber || '',
+    size: o?.size || 'Medium (51–250 employees)',
+    employeeCount: o?.employeeCount ?? '',
+    departmentCount: o?.departmentCount ?? '',
+    primaryDepartmentCount:
+      Array.isArray(o?.primaryDepartments) && o.primaryDepartments.length > 0
+        ? o.primaryDepartments.length
+        : (o?.primaryDepartmentCount || 0),
+    branchCount: o?.branchCount ?? '',
+    primaryDepartments: Array.isArray(o?.primaryDepartments) ? o.primaryDepartments : [],
+    organisationStructure: o?.organisationStructure || 'Centralised',
+  });
+
+  const hasUnsavedPersonalChanges = () => {
+    if (!user) return false;
+    const saved = buildProfileFormFromUser(user);
+    return ['firstName', 'lastName', 'email', 'department', 'designation', 'phone'].some(
+      k => String(profileForm[k] ?? '').trim() !== String(saved[k] ?? '').trim()
+    );
+  };
+
+  const hasUnsavedOrgChanges = () => {
+    if (!orgProfile) return false;
+    if (customOrgDept.trim()) return true;
+    const saved = buildOrgFormFromProfile(orgProfile);
+    const scalarFields = [
+      'name',
+      'displayName',
+      'orgType',
+      'industry',
+      'website',
+      'logoUrl',
+      'description',
+      'yearEstablished',
+      'domain',
+      'country',
+      'state',
+      'city',
+      'registeredAddress',
+      'postalCode',
+      'contactEmail',
+      'contactNumber',
+      'size',
+      'employeeCount',
+      'departmentCount',
+      'branchCount',
+      'organisationStructure',
+    ];
+    if (scalarFields.some(k => String(orgForm[k] ?? '').trim() !== String(saved[k] ?? '').trim())) {
+      return true;
+    }
+    const currDepts = (orgForm.primaryDepartments || []).map(d => String(d || '').trim());
+    const savedDepts = (saved.primaryDepartments || []).map(d => String(d || '').trim());
+    if (currDepts.length !== savedDepts.length) return true;
+    return currDepts.some((d, i) => d !== savedDepts[i]);
+  };
+
+  const resetPersonalEditState = () => {
+    if (user) {
+      setProfileForm(buildProfileFormFromUser(user));
+    }
+    isEditingPersonalRef.current = false;
+    setIsEditingPersonal(false);
+  };
+
+  const resetOrgEditState = () => {
+    if (orgProfile) {
+      setOrgForm(buildOrgFormFromProfile(orgProfile));
+    }
+    setCustomOrgDept('');
+    isEditingOrgRef.current = false;
+    setIsEditingOrg(false);
+  };
 
   // Toast & Clipboard
   const [uiMessage, setUiMessage] = useState({ text: '', type: 'success' });
@@ -724,18 +1069,26 @@ export default function DashboardPage() {
     setTimeout(() => setUiMessage({ text: '', type: 'success' }), 4200);
   };
 
-  // Sync profile form when user updates
   useEffect(() => {
-    if (user) {
-      setProfileForm({
-        firstName: user.firstName || '',
-        lastName: user.lastName || '',
-        department: user.department || '',
-        designation: user.designation || '',
-        phone: user.phone || '',
-      });
+    isEditingOrgRef.current = isEditingOrg;
+  }, [isEditingOrg]);
+
+  useEffect(() => {
+    isEditingPersonalRef.current = isEditingPersonal;
+  }, [isEditingPersonal]);
+
+  // Sync profile form when user updates (skip overwriting while actively editing)
+  useEffect(() => {
+    if (user && !isEditingPersonalRef.current) {
+      setProfileForm(buildProfileFormFromUser(user));
     }
   }, [user]);
+
+  useEffect(() => {
+    if (emailOtpCooldown <= 0) return;
+    const t = setTimeout(() => setEmailOtpCooldown(c => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [emailOtpCooldown]);
 
   // ── Data Fetching ──
   const fetchStatsAndActivity = async () => {
@@ -753,8 +1106,8 @@ export default function DashboardPage() {
     }
   };
 
-  const fetchCampaigns = async () => {
-    setLoadingCampaigns(true);
+  const fetchCampaigns = async (silent = false) => {
+    if (!silent) setLoadingCampaigns(true);
     try {
       const res = await api.get('/campaigns');
       setCampaigns(res.campaigns || []);
@@ -762,12 +1115,12 @@ export default function DashboardPage() {
       setLoadingCampaigns(false);
     } catch (err) {
       setLoadingCampaigns(false);
-      showToast(err.message, 'error');
+      if (!silent) showToast(err.message, 'error');
     }
   };
 
-  const fetchMembers = async () => {
-    setLoadingMembers(true);
+  const fetchMembers = async (silent = false) => {
+    if (!silent) setLoadingMembers(true);
     try {
       const res = await api.get('/members');
       setManagers(res.managers || []);
@@ -775,7 +1128,7 @@ export default function DashboardPage() {
       setLoadingMembers(false);
     } catch (err) {
       setLoadingMembers(false);
-      showToast(err.message, 'error');
+      if (!silent) showToast(err.message, 'error');
     }
   };
 
@@ -785,47 +1138,123 @@ export default function DashboardPage() {
       if (res?.organisation) {
         const o = res.organisation;
         setOrgProfile(o);
-        setOrgForm({
-          name: o.name || '',
-          displayName: o.displayName || '',
-          orgType: o.orgType || 'Private Company',
-          industry: o.industry || 'Information Technology',
-          website: o.website || '',
-          logoUrl: o.logoUrl || '',
-          description: o.description || '',
-          yearEstablished: o.yearEstablished || '',
-          domain: o.domain || '',
-          country: o.country || '',
-          state: o.state || '',
-          city: o.city || '',
-          registeredAddress: o.registeredAddress || '',
-          postalCode: o.postalCode || '',
-          contactEmail: o.contactEmail || '',
-          contactNumber: o.contactNumber || '',
-          size: o.size || 'Medium (51–250 employees)',
-          employeeCount: o.employeeCount ?? '',
-          departmentCount: o.departmentCount ?? '',
-          branchCount: o.branchCount ?? '',
-          primaryDepartments: Array.isArray(o.primaryDepartments) ? o.primaryDepartments : [],
-          organisationStructure: o.organisationStructure || 'Centralised',
-        });
+        // Never overwrite unsaved edits while the Administrator is actively editing the form
+        if (!isEditingOrgRef.current) {
+          setOrgForm(buildOrgFormFromProfile(o));
+        }
       }
     } catch (err) {
       console.warn('Failed to fetch organisation profile:', err.message);
     }
   };
 
-  const refreshAllData = () => {
+  const refreshAllData = (silent = false) => {
     fetchStatsAndActivity();
-    fetchCampaigns();
-    fetchMembers();
+    fetchCampaigns(silent);
+    fetchMembers(silent);
     fetchOrgProfile();
     checkLocalDraft();
   };
 
   useEffect(() => {
-    refreshAllData();
+    refreshAllData(false);
   }, [activeView, portalMode]);
+
+  // Silently sync when returning to the Admin Portal tab (without flashing "Loading...")
+  useEffect(() => {
+    const handleFocus = () => {
+      if (!suppressFocusRefreshRef.current) {
+        refreshAllData(true);
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [activeView, portalMode]);
+
+  // Load any pending Admin ownership transfer on mount (or if transfer completed offline, trigger countdown + finalize)
+  useEffect(() => {
+    if (!isAdmin) return;
+    if (user?.transferCompleted && !transferSuccessState) {
+      suppressFocusRefreshRef.current = true;
+      setTransferSuccessState({
+        message: user.transferCompleted.message || 'Admin changed successfully.',
+        needsFinalize: true,
+      });
+      setShowDeleteAccountModal(true);
+      setLogoutCountdown(5);
+      return;
+    }
+    let active = true;
+    api.get('/auth/admin/pending-transfer')
+      .then(res => {
+        if (active && res?.pendingTransfer) {
+          setPendingAdminTransfer(res.pendingTransfer);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isAdmin, user?.transferCompleted]);
+
+  useEffect(() => {
+    if (logoutCountdown === null) return;
+    if (logoutCountdown <= 0) {
+      (async () => {
+        if (transferSuccessState?.needsFinalize) {
+          try {
+            await api.post('/auth/admin/finalize-transfer-logout', {});
+          } catch {
+            // Best-effort finalize; server cleanup handles fallback
+          }
+        }
+        logout();
+      })();
+      return;
+    }
+    const timer = setTimeout(() => {
+      setLogoutCountdown(c => (c !== null && c > 0 ? c - 1 : 0));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [logoutCountdown, logout, transferSuccessState]);
+
+  // Continuously poll transfer status anywhere in DashboardPage while an Admin transfer is pending
+  useEffect(() => {
+    if (!isAdmin || !pendingAdminTransfer?.token || transferSuccessState) return;
+    let active = true;
+    const interval = setInterval(async () => {
+      try {
+        const res = await api.get(`/auth/admin/transfer-status/${encodeURIComponent(pendingAdminTransfer.token)}`);
+        if (!active) return;
+        if (res.verified) {
+          suppressFocusRefreshRef.current = true;
+          if (res.activityLog) {
+            setActivities(prev => [res.activityLog, ...prev]);
+          }
+          setPendingAdminTransfer(null);
+          setTransferSuccessState({
+            message: 'Admin changed successfully.',
+            needsFinalize: true,
+          });
+          setShowDeleteAccountModal(true);
+          setLogoutCountdown(5);
+          showToast('Admin changed successfully.');
+        } else if (res.expired) {
+          setPendingAdminTransfer(null);
+          setDeleteAccountMode(null);
+          setDeleteAccountError('Verification link expired. Your account remains active.');
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [isAdmin, pendingAdminTransfer, transferSuccessState]);
 
   // ── Derived Distinct Lists for Filters ──
   const shDepartments = useMemo(
@@ -910,6 +1339,34 @@ export default function DashboardPage() {
     });
   }, [stakeholders, shSearch, shDeptFilter, shDesigFilter, shCatFilter, shStatusFilter]);
 
+  // Filtered-aware selections: only items currently visible under active filters can be bulk-selected/deleted
+  const getManagerRowKey = m => (m.id ? `user:${m.id}` : `invite:${m.invitation_id || m.email}`);
+
+  const effectiveSelectedShIds = useMemo(() => {
+    const visibleIdSet = new Set(filteredStakeholders.map(s => s.id));
+    return selectedShIds.filter(id => visibleIdSet.has(id));
+  }, [selectedShIds, filteredStakeholders]);
+
+  const allStakeholderDeliveryState = useMemo(() => {
+    if (filteredStakeholders.length === 0) return null;
+    let hasPotent = false;
+    let hasBoth = false;
+    for (const s of filteredStakeholders) {
+      const mode = String(s.email_delivery_mode || 'POTENTMAIL').toUpperCase() === 'BOTH' ? 'BOTH' : 'POTENTMAIL';
+      if (mode === 'BOTH') hasBoth = true;
+      else hasPotent = true;
+      if (hasPotent && hasBoth) return 'MIXED';
+    }
+    return hasBoth ? 'BOTH' : 'POTENTMAIL';
+  }, [filteredStakeholders]);
+
+  const effectiveSelectedManagerKeys = useMemo(() => {
+    const visibleKeySet = new Set(
+      filteredManagers.filter(m => m.id !== user?.id).map(getManagerRowKey)
+    );
+    return selectedManagerKeys.filter(k => visibleKeySet.has(k));
+  }, [selectedManagerKeys, filteredManagers, user?.id]);
+
   // Active Stakeholders for Campaign Manager Picker
   const activeStakeholders = useMemo(
     () => stakeholders.filter(s => s.status === 'active' || s.is_active === true),
@@ -932,13 +1389,25 @@ export default function DashboardPage() {
     });
   }, [activeStakeholders, pickerSearch, pickerDept, pickerDesig, pickerCat]);
 
+  const activeOrgManagers = useMemo(
+    () => managers.filter(m => m.type === 'active' && m.account_status === 'ACTIVE'),
+    [managers]
+  );
+
+  const hasPeerManagers = useMemo(
+    () => activeOrgManagers.length > 1 || campaigns.some(c => c.created_by !== user?.id),
+    [activeOrgManagers, campaigns, user?.id]
+  );
+
+  const showCampaignManagerCol = portalMode === 'ADMIN' || campaignScopeFilter !== 'MINE';
+
   // Filtered Campaigns
   const displayedCampaigns = useMemo(() => {
     const source = campaignSubTab === 'deleted' ? deletedCampaigns : campaigns;
     return source.filter(c => {
-      // If in MANAGER mode, my_campaigns shows campaigns created by user (or all org campaigns if they want, let's show all or own)
-      if (portalMode === 'MANAGER' && activeView === 'my_campaigns' && !isAdmin) {
-        // Non-admin managers see all org campaigns or their own; backend returns org campaigns
+      if (portalMode === 'MANAGER' && campaignSubTab === 'active') {
+        if (campaignScopeFilter === 'MINE' && c.created_by !== user?.id) return false;
+        if (campaignScopeFilter === 'OTHERS' && c.created_by === user?.id) return false;
       }
       if (filterByManagerId && c.created_by !== filterByManagerId) {
         return false;
@@ -963,7 +1432,7 @@ export default function DashboardPage() {
 
       return matchSearch && matchStatus && matchDate;
     });
-  }, [campaigns, deletedCampaigns, campaignSubTab, campaignSearch, campaignStatusFilter, campaignDateFrom, campaignDateTo, filterByManagerId, portalMode, activeView, isAdmin]);
+  }, [campaigns, deletedCampaigns, campaignSubTab, campaignScopeFilter, campaignSearch, campaignStatusFilter, campaignDateFrom, campaignDateTo, filterByManagerId, portalMode, user?.id]);
 
   // ── Handlers ──
   const handleCopyOrgCode = () => {
@@ -973,10 +1442,50 @@ export default function DashboardPage() {
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
+  // Live Bulk CSV/Excel Department Validation
+  const managerBulkDeptEval = useMemo(() => {
+    const activeRows = managerCsvPreviewRows.filter(r => r.isValid || r.isExistingDuplicate);
+    if (activeRows.length === 0) return { valid: true };
+    return evaluateBulkDepartments({
+      rows: activeRows,
+      org: orgProfile || user,
+    });
+  }, [managerCsvPreviewRows, orgProfile, user]);
+
+  const stakeholderBulkDeptEval = useMemo(() => {
+    const activeRows = csvPreviewRows.filter(r => r.isValid || r.isExistingDuplicate);
+    if (activeRows.length === 0) return { valid: true };
+    return evaluateBulkDepartments({
+      rows: activeRows,
+      org: orgProfile || user,
+    });
+  }, [csvPreviewRows, orgProfile, user]);
+
+  const eligibleMatchedManagerRows = useMemo(
+    () =>
+      managerCsvPreviewRows.filter(
+        r => (r.isValid || r.isExistingDuplicate) && isDepartmentAllowedForRow(r, orgProfile || user)
+      ),
+    [managerCsvPreviewRows, orgProfile, user]
+  );
+
+  const eligibleMatchedStakeholderRows = useMemo(
+    () =>
+      csvPreviewRows.filter(
+        r => (r.isValid || r.isExistingDuplicate) && isDepartmentAllowedForRow(r, orgProfile || user)
+      ),
+    [csvPreviewRows, orgProfile, user]
+  );
+
   // Invite Campaign Manager (Option B: Invite Link)
   const validateInviteManager = () => {
     const errs = {};
-    if (!inviteManagerForm.fullName.trim()) errs.fullName = 'Full Name is required.';
+    const trimmedName = inviteManagerForm.fullName.trim();
+    if (!trimmedName) {
+      errs.fullName = 'Full Name is required.';
+    } else if (/@/.test(trimmedName) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedName)) {
+      errs.fullName = 'Please enter the manager’s full name (not an email address).';
+    }
     if (!inviteManagerForm.email.trim()) {
       errs.email = 'Official Email is required.';
     } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inviteManagerForm.email.trim())) {
@@ -991,7 +1500,19 @@ export default function DashboardPage() {
         errs.email = chk.error;
       }
     }
-    if (!inviteManagerForm.department.trim()) errs.department = 'Department is required.';
+    if (!inviteManagerForm.department.trim()) {
+      errs.department = 'Department is required.';
+    } else {
+      const deptEval = evaluateManualDepartment({
+        department: inviteManagerForm.department.trim(),
+        org: orgProfile || user,
+        managers,
+        stakeholders,
+      });
+      if (!deptEval.valid) {
+        errs.department = deptEval.error;
+      }
+    }
     if (!inviteManagerForm.designation.trim()) errs.designation = 'Designation is required.';
 
     const phoneClean = (inviteManagerForm.phone || '').trim().replace(/\D/g, '');
@@ -1017,7 +1538,7 @@ export default function DashboardPage() {
         ...inviteManagerForm,
         phone: inviteManagerForm.phone.trim().replace(/\D/g, '')
       });
-      showToast(res.message);
+      showToast(res.message, res.realEmailStatus === 'FAILED' ? 'error' : 'success');
       setShowInviteManagerModal(false);
       setInviteManagerForm({ fullName: '', email: '', department: '', designation: '', phone: '' });
       refreshAllData();
@@ -1029,15 +1550,43 @@ export default function DashboardPage() {
   };
 
   // Bulk Manager CSV Handlers
+  const openBulkManagerCsvModal = () => {
+    setManagerCsvRawText('');
+    setManagerCsvPreviewRows([]);
+    setManagerUploadedFileName('');
+    setShowBulkManagerCsvModal(true);
+  };
+
+  const closeBulkManagerCsvModal = () => {
+    setShowBulkManagerCsvModal(false);
+    setManagerCsvRawText('');
+    setManagerCsvPreviewRows([]);
+    setManagerUploadedFileName('');
+  };
+
   const handleManagerCsvTextChange = text => {
     setManagerCsvRawText(text);
-    setManagerCsvPreviewRows(parseManagerCsvText(text));
+    const parsed = parseManagerCsvText(text, managers, orgProfile || user);
+    setManagerCsvPreviewRows(parsed);
+    return parsed;
   };
 
   const handleManagerCsvFileUpload = e => {
     const file = e.target.files?.[0];
     if (!file) return;
     setManagerUploadedFileName(file.name);
+    const applyParsedAndNotify = csvText => {
+      const parsed = handleManagerCsvTextChange(csvText);
+      const bulkEval = evaluateBulkDepartments({
+        rows: parsed.filter(r => r.isValid || r.isExistingDuplicate),
+        org: orgProfile || user,
+      });
+      if (!bulkEval.valid) {
+        showToast(bulkEval.error, 'error');
+      } else {
+        showToast(`Loaded ${file.name} successfully.`);
+      }
+    };
     const isExcel = /\.(xlsx|xls)$/i.test(file.name);
     if (isExcel) {
       const reader = new FileReader();
@@ -1048,8 +1597,7 @@ export default function DashboardPage() {
           const firstSheetName = workbook.SheetNames[0];
           const worksheet = workbook.Sheets[firstSheetName];
           const csvText = XLSX.utils.sheet_to_csv(worksheet);
-          handleManagerCsvTextChange(csvText);
-          showToast(`Imported ${file.name} successfully.`);
+          applyParsedAndNotify(csvText);
         } catch (err) {
           console.error('Excel parse error:', err);
           showToast('Failed to parse Excel file. Please ensure it is a valid .xlsx or .xls file.', 'error');
@@ -1060,18 +1608,20 @@ export default function DashboardPage() {
       const reader = new FileReader();
       reader.onload = evt => {
         const content = evt.target?.result || '';
-        handleManagerCsvTextChange(String(content));
+        applyParsedAndNotify(String(content));
       };
       reader.readAsText(file);
     }
+    e.target.value = '';
   };
 
   const handleDownloadSampleManagerCsv = () => {
-    const blob = new Blob([SAMPLE_MANAGER_CSV_CONTENT], { type: 'text/csv;charset=utf-8;' });
+    const headerOnlyCsv = 'Full Name,Phone Number,Official Email,Department,Designation\n';
+    const blob = new Blob([headerOnlyCsv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'potentpolicy_campaign_managers_sample.csv';
+    a.download = 'potentpolicy_campaign_managers_template.csv';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1080,40 +1630,100 @@ export default function DashboardPage() {
     try {
       const data = [
         ['Full Name', 'Phone Number', 'Official Email', 'Department', 'Designation'],
-        ['Hasan Shek', '9912812398', 'shekhasan@ibm.com', 'Marketing', 'Digital Marketing Lead'],
-        ['Priya Nair', '9000000001', 'priya.nair@ibm.com', 'Software', 'Software Development Manager'],
       ];
       const ws = XLSX.utils.aoa_to_sheet(data);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'CampaignManagers');
-      XLSX.writeFile(wb, 'potentpolicy_campaign_managers_sample.xlsx');
+      XLSX.writeFile(wb, 'potentpolicy_campaign_managers_template.xlsx');
     } catch (err) {
       console.error('Excel export error:', err);
       showToast('Error generating Excel sample file.', 'error');
     }
   };
 
-  const handleConfirmManagerCsvImport = async () => {
-    const validRows = managerCsvPreviewRows.filter(r => r.isValid);
-    if (validRows.length === 0) {
-      showToast('No valid manager rows found to import. Please check errors in the preview table.', 'error');
+  const executeManagerBulkImport = async (rowsToSend, mode = 'ignore_duplicates') => {
+    if (!rowsToSend || rowsToSend.length === 0) {
+      showToast('No manager rows selected to import.', 'error');
+      return;
+    }
+    const overwriteManagerEmails =
+      mode === 'overwrite'
+        ? new Set(rowsToSend.map(r => String(r.email || '').toLowerCase().trim()).filter(Boolean))
+        : null;
+    const deptEval = evaluateBulkDepartments({
+      rows: rowsToSend,
+      org: orgProfile || user,
+      managers,
+      stakeholders,
+      overwriteManagerEmails,
+    });
+    if (!deptEval.valid) {
+      showToast(deptEval.error, 'error');
       return;
     }
     setImportingManagerCsv(true);
     try {
       const res = await api.post('/members/managers/bulk', {
-        managers: validRows,
+        managers: rowsToSend,
+        mode,
       });
-      showToast(res.message);
-      setShowBulkManagerCsvModal(false);
-      setManagerCsvRawText('');
-      setManagerCsvPreviewRows([]);
-      refreshAllData();
+      if ((res.importedCount || 0) === 0 && (res.updatedCount || 0) === 0) {
+        const firstErr = res.errors && res.errors.length > 0 ? ` ${res.errors[0]}` : '';
+        showToast(`${res.message}${firstErr}`, 'error');
+      } else {
+        showToast(res.message);
+        setBulkDupPrompt(null);
+        closeBulkManagerCsvModal();
+        refreshAllData(true);
+      }
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
       setImportingManagerCsv(false);
     }
+  };
+
+  const handleConfirmManagerCsvImport = async () => {
+    const hasUnknownDepts = (managerBulkDeptEval.unknownDepts?.length || 0) > 0;
+    if (!managerBulkDeptEval.valid && !hasUnknownDepts) {
+      showToast(managerBulkDeptEval.error, 'error');
+      return;
+    }
+
+    const targetRows = hasUnknownDepts
+      ? eligibleMatchedManagerRows
+      : managerCsvPreviewRows.filter(r => r.isValid || r.isExistingDuplicate);
+
+    const newRows = targetRows.filter(r => r.isValid);
+    const existingDupRows = targetRows.filter(r => r.isExistingDuplicate);
+    const batchDupCount = managerCsvPreviewRows.filter(r => r.isBatchDuplicate).length;
+
+    if (newRows.length === 0 && existingDupRows.length === 0) {
+      showToast(
+        hasUnknownDepts
+          ? 'No eligible manager rows with allowed departments found to import.'
+          : 'No valid manager rows found to import. Please check errors in the preview table.',
+        'error'
+      );
+      return;
+    }
+
+    const matchedDeptEval = evaluateBulkDepartments({ rows: targetRows, org: orgProfile || user });
+    if (!matchedDeptEval.valid) {
+      showToast(matchedDeptEval.error, 'error');
+      return;
+    }
+
+    if (existingDupRows.length > 0) {
+      setBulkDupPrompt({
+        entity: 'managers',
+        newRows,
+        existingDupRows,
+        batchDupCount,
+      });
+      return;
+    }
+    await executeManagerBulkImport(newRows, 'ignore_duplicates');
   };
 
   // Open Edit Manager Modal
@@ -1122,7 +1732,7 @@ export default function DashboardPage() {
     setEditManagerForm({
       fullName: `${m.first_name || ''} ${m.last_name || ''}`.trim(),
       email: m.email || '',
-      department: m.department || '',
+      department: resolveCanonicalDepartment(m.department || '', orgProfile || user || {}).canonical || '',
       designation: m.designation || '',
       phone: m.phone || '',
     });
@@ -1132,8 +1742,30 @@ export default function DashboardPage() {
   const handleSaveEditManager = async e => {
     e.preventDefault();
     if (!editingManager?.id) return;
+    const cleanDept = (editManagerForm.department || '').trim();
+    if (!cleanDept) {
+      showToast('Department is required.', 'error');
+      return;
+    }
+    const cleanPhone = (editManagerForm.phone || '').trim();
+    if (cleanPhone && !/^\d{10}$/.test(cleanPhone)) {
+      showToast('Contact number must be a valid 10-digit number.', 'error');
+      return;
+    }
+    const deptEval = evaluateManualDepartment({
+      department: cleanDept,
+      org: orgProfile || user,
+    });
+    if (!deptEval.valid) {
+      showToast(deptEval.error, 'error');
+      return;
+    }
     try {
-      const res = await api.put(`/members/managers/${editingManager.id}`, editManagerForm);
+      const res = await api.put(`/members/managers/${editingManager.id}`, {
+        ...editManagerForm,
+        department: deptEval.canonicalDepartment || cleanDept,
+        phone: cleanPhone,
+      });
       showToast(res.message);
       setShowEditManagerModal(false);
       refreshAllData();
@@ -1184,7 +1816,7 @@ export default function DashboardPage() {
       const res = await api.post(`/members/managers/invitations/${encodeURIComponent(inviteId)}/resend`, {
         email: m.email
       });
-      showToast(res.message);
+      showToast(res.message, res.realEmailStatus === 'FAILED' ? 'error' : 'success');
       refreshAllData();
     } catch (err) {
       const msg = err.data?.error || err.message || '';
@@ -1215,11 +1847,13 @@ export default function DashboardPage() {
 
   const handleDeleteManager = async m => {
     if (!m.id) return;
-    if (
-      !window.confirm(
-        `Are you sure you want to remove Campaign Manager "${m.full_name}"? If they have created campaigns, the account will be deactivated instead to preserve consultation audit history.`
-      )
-    ) {
+    const isUnregistered = String(m.status || '').toLowerCase() === 'not_registered';
+    const confirmMsg = isUnregistered
+      ? `Are you sure you want to remove unregistered Campaign Manager "${m.full_name}"? Their account will be permanently deleted.`
+      : (m.campaigns_created_count || 0) === 0
+        ? `Are you sure you want to remove Campaign Manager "${m.full_name}"? Since they have no campaigns, their account will be permanently deleted.`
+        : `Are you sure you want to remove Campaign Manager "${m.full_name}"? If they have created campaigns, the account will be deactivated instead to preserve consultation audit history.`;
+    if (!window.confirm(confirmMsg)) {
       return;
     }
     try {
@@ -1255,12 +1889,25 @@ export default function DashboardPage() {
     setEditingStakeholder(s);
     setStakeholderFormErrors({});
     const isPreset = PRESET_CATEGORIES.includes(s.category);
+    const orgDomain = (orgProfile?.domain || user?.domain || '').toLowerCase().trim().replace(/^@/, '');
+    const storedEmail = (s.email || '').trim();
+    const storedAlt = (s.alternate_email || '').trim();
+    const storedEmailDomain = storedEmail.toLowerCase().split('@')[1] || '';
+    const matchesOrgDomain =
+      Boolean(orgDomain) &&
+      (storedEmailDomain === orgDomain || storedEmailDomain.endsWith(`.${orgDomain}`));
+    const isCustomerPersonalPrimary =
+      (s.category || '').trim().toLowerCase() === 'customer' &&
+      !storedAlt &&
+      Boolean(storedEmail) &&
+      !matchesOrgDomain;
+
     setStakeholderForm({
       fullName: `${s.first_name || ''} ${s.last_name || ''}`.trim(),
-      email: s.email || '',
-      alternateEmail: s.alternate_email || '',
+      email: isCustomerPersonalPrimary ? '' : storedEmail,
+      alternateEmail: isCustomerPersonalPrimary ? storedEmail : storedAlt,
       contact: s.contact || '',
-      department: s.department || '',
+      department: resolveCanonicalDepartment(s.department || '', orgProfile || user || {}).canonical || '',
       designation: s.designation || '',
       category: isPreset ? s.category : 'CUSTOM',
       customCategory: isPreset ? '' : s.category || '',
@@ -1292,23 +1939,80 @@ export default function DashboardPage() {
       errors.fullName = 'Full Name must be at least 2 characters.';
     }
 
-    if (!email) {
+    const cleanEmpId = (stakeholderForm.employeeId || '').trim();
+    const editingId = editingStakeholder?.id;
+    const resolvedCategory =
+      stakeholderForm.category === 'CUSTOM'
+        ? (stakeholderForm.customCategory || '').trim()
+        : (stakeholderForm.category || '').trim();
+    const isCustomer = resolvedCategory.toLowerCase() === 'customer';
+    const primaryEmailCandidate = (email || (isCustomer ? altEmail : '')).toLowerCase();
+
+    if (isCustomer) {
+      if (!email && !altEmail) {
+        errors.alternateEmail = 'Please enter an email address for the customer.';
+      }
+      if (email) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          errors.email = 'Please enter a valid email address.';
+        } else {
+          const chk = validateOrgEmailDomain(email, orgDomain, orgName, resolvedCategory);
+          if (!chk.valid) {
+            errors.email = chk.error;
+          } else {
+            const dupEmailRow = stakeholders.find(
+              s => s.id !== editingId && (s.email || '').toLowerCase().trim() === email.toLowerCase()
+            );
+            if (dupEmailRow) {
+              errors.email = `A stakeholder with this email already exists (${dupEmailRow.name || dupEmailRow.email}).`;
+            }
+          }
+        }
+      }
+    } else if (!email) {
       errors.email = 'Official work email is required.';
     } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       errors.email = 'Please enter a valid email address.';
     } else {
-      const chk = validateOrgEmailDomain(email, orgDomain, orgName);
+      const chk = validateOrgEmailDomain(email, orgDomain, orgName, resolvedCategory);
       if (!chk.valid) {
         errors.email = chk.error;
+      } else {
+        const dupEmailRow = stakeholders.find(
+          s => s.id !== editingId && (s.email || '').toLowerCase().trim() === email.toLowerCase()
+        );
+        if (dupEmailRow) {
+          errors.email = `A stakeholder with this official email already exists (${dupEmailRow.name || dupEmailRow.email}).`;
+        }
+      }
+    }
+
+    if (!cleanEmpId) {
+      errors.employeeId = 'Employee / Stakeholder ID is required.';
+    } else {
+      const dupIdRow = stakeholders.find(
+        s => s.id !== editingId && (s.employee_id || '').toUpperCase().trim() === cleanEmpId.toUpperCase()
+      );
+      if (dupIdRow) {
+        errors.employeeId = `Stakeholder ID "${cleanEmpId}" is already assigned to ${dupIdRow.name || dupIdRow.email}.`;
       }
     }
 
     if (altEmail) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(altEmail)) {
-        errors.alternateEmail = 'Please enter a valid alternate email address.';
-      } else if (altEmail.toLowerCase() === email.toLowerCase()) {
-        errors.alternateEmail = 'Alternate email cannot be identical to the official work email.';
-      } else {
+        errors.alternateEmail = isCustomer
+          ? 'Please enter a valid email address.'
+          : 'Please enter a valid alternate email address.';
+      } else if (email && altEmail.toLowerCase() === email.toLowerCase()) {
+        errors.alternateEmail = 'Both email addresses cannot be identical.';
+      } else if (isCustomer && !email) {
+        const dupAltRow = stakeholders.find(
+          s => s.id !== editingId && (s.email || '').toLowerCase().trim() === primaryEmailCandidate
+        );
+        if (dupAltRow) {
+          errors.alternateEmail = `A stakeholder with this email already exists (${dupAltRow.name || dupAltRow.email}).`;
+        }
+      } else if (!isCustomer) {
         const altChk = validateOrgEmailDomain(altEmail, orgDomain, orgName);
         if (!altChk.valid) {
           errors.alternateEmail = altChk.error;
@@ -1316,7 +2020,9 @@ export default function DashboardPage() {
       }
     }
 
-    if (phone) {
+    if (!phone) {
+      errors.contact = 'Contact number is required.';
+    } else {
       const cleanPhone = phone.replace(/[\s\-\(\)\+]/g, '');
       const digits10 = cleanPhone.length === 12 && cleanPhone.startsWith('91') ? cleanPhone.slice(2) : cleanPhone;
       if (!/^\d{10}$/.test(digits10)) {
@@ -1333,6 +2039,20 @@ export default function DashboardPage() {
       }
     }
 
+    if (!errors.department && stakeholderForm.department?.trim()) {
+      const deptEval = evaluateManualDepartment({
+        department: stakeholderForm.department.trim(),
+        category: resolvedCategory,
+        org: orgProfile || user,
+        managers,
+        stakeholders,
+        excludeStakeholderId: editingId || null,
+      });
+      if (!deptEval.valid) {
+        errors.department = deptEval.error;
+      }
+    }
+
     if (stakeholderForm.category === 'CUSTOM' && !stakeholderForm.customCategory?.trim()) {
       errors.customCategory = 'Please specify the custom category name.';
     }
@@ -1342,6 +2062,7 @@ export default function DashboardPage() {
 
   const handleSaveStakeholder = async e => {
     e.preventDefault();
+    if (savingStakeholder) return;
     const errors = validateStakeholder();
     if (Object.keys(errors).length > 0) {
       setStakeholderFormErrors(errors);
@@ -1354,20 +2075,25 @@ export default function DashboardPage() {
       stakeholderForm.category === 'CUSTOM'
         ? stakeholderForm.customCategory.trim() || 'Other'
         : stakeholderForm.category;
+    const isCustomer = resolvedCategory.toLowerCase() === 'customer';
+    const rawWorkEmail = stakeholderForm.email.trim();
+    const rawGeneralEmail = stakeholderForm.alternateEmail.trim();
+    const primaryEmail = rawWorkEmail || (isCustomer ? rawGeneralEmail : '');
+    const secondaryAltEmail = rawWorkEmail ? rawGeneralEmail : '';
 
     const payload = {
-      fullName: stakeholderForm.fullName,
-      email: stakeholderForm.email,
-      alternateEmail: stakeholderForm.alternateEmail,
-      contact: stakeholderForm.contact,
-      department: stakeholderForm.department,
-      designation: stakeholderForm.designation,
+      fullName: stakeholderForm.fullName.trim(),
+      email: primaryEmail,
+      alternateEmail: secondaryAltEmail,
+      contact: stakeholderForm.contact.trim(),
+      department: stakeholderForm.department.trim(),
+      designation: stakeholderForm.designation.trim(),
       category: resolvedCategory,
-      employeeId: stakeholderForm.employeeId,
-      status: stakeholderForm.status,
+      employeeId: stakeholderForm.employeeId.trim(),
       notes: stakeholderForm.notes,
     };
 
+    setSavingStakeholder(true);
     try {
       if (editingStakeholder) {
         const res = await api.put(`/members/stakeholders/${editingStakeholder.id}`, payload);
@@ -1379,7 +2105,127 @@ export default function DashboardPage() {
       setShowStakeholderModal(false);
       refreshAllData();
     } catch (err) {
-      showToast(err.response?.data?.error || err.message, 'error');
+      showToast(err.data?.error || err.response?.data?.error || err.message, 'error');
+    } finally {
+      setSavingStakeholder(false);
+    }
+  };
+
+  const handleToggleStakeholderDeliveryMode = async (s, nextMode) => {
+    if (updatingDeliveryId === s.id) return;
+    setUpdatingDeliveryId(s.id);
+    try {
+      const res = await api.patch(`/members/stakeholders/${s.id}/delivery-mode`, {
+        deliveryMode: nextMode,
+      });
+      setStakeholders(prev =>
+        prev.map(item =>
+          item.id === s.id
+            ? { ...item, email_delivery_mode: res.emailDeliveryMode || nextMode }
+            : item
+        )
+      );
+      showToast(res.message);
+    } catch (err) {
+      showToast(err.data?.error || err.response?.data?.error || err.message || 'Failed to update delivery preference.', 'error');
+    } finally {
+      setUpdatingDeliveryId(null);
+    }
+  };
+
+  const handleBulkStakeholderDeliveryMode = async nextMode => {
+    if (bulkUpdatingDelivery || filteredStakeholders.length === 0) return;
+    const isFiltered = filteredStakeholders.length < stakeholders.length;
+    const targetIds = filteredStakeholders.map(s => s.id);
+    setBulkUpdatingDelivery(true);
+    try {
+      const payload = isFiltered
+        ? { deliveryMode: nextMode, stakeholderIds: targetIds }
+        : { deliveryMode: nextMode };
+      const res = await api.patch('/members/stakeholders/bulk-delivery-mode', payload);
+      const appliedMode = res.emailDeliveryMode || nextMode;
+      const targetSet = isFiltered ? new Set(targetIds) : null;
+      setStakeholders(prev =>
+        prev.map(item =>
+          !targetSet || targetSet.has(item.id)
+            ? { ...item, email_delivery_mode: appliedMode }
+            : item
+        )
+      );
+      showToast(res.message);
+    } catch (err) {
+      showToast(
+        err.data?.error || err.response?.data?.error || err.message || 'Failed to update delivery preference for stakeholders.',
+        'error'
+      );
+    } finally {
+      setBulkUpdatingDelivery(false);
+    }
+  };
+
+  const handleSendStakeholderInvite = async s => {
+    if (sendingInviteId === s.id) return;
+    setSendingInviteId(s.id);
+    try {
+      const res = await api.post(`/members/stakeholders/${s.id}/send-invite`);
+      setStakeholders(prev =>
+        prev.map(item =>
+          item.id === s.id
+            ? {
+                ...item,
+                invite_sent_at: new Date().toISOString(),
+                invite_potentmail_status: res.potentmailStatus || 'SENT',
+                invite_real_email_status: res.realEmailStatus || item.invite_real_email_status,
+                invite_real_email_error: res.realEmailError || null,
+              }
+            : item
+        )
+      );
+      showToast(res.message, res.realEmailStatus === 'FAILED' ? 'error' : 'success');
+      refreshAllData(true);
+    } catch (err) {
+      showToast(err.data?.error || err.response?.data?.error || err.message || 'Failed to send invite.', 'error');
+    } finally {
+      setSendingInviteId(null);
+    }
+  };
+
+  const handleBulkSendStakeholderInvites = async () => {
+    const targetIds = effectiveSelectedShIds.filter(id => {
+      const rec = stakeholders.find(s => s.id === id);
+      return rec && rec.status === 'not_registered';
+    });
+    if (targetIds.length === 0 || sendingBulkInvites) return;
+    setSendingBulkInvites(true);
+    try {
+      const res = await api.post('/members/stakeholders/bulk-send-invite', { stakeholderIds: targetIds });
+      showToast(res.message, (res.realEmailFailedCount || 0) > 0 ? 'error' : 'success');
+      refreshAllData(true);
+    } catch (err) {
+      showToast(err.data?.error || err.response?.data?.error || err.message || 'Failed to dispatch invites.', 'error');
+    } finally {
+      setSendingBulkInvites(false);
+    }
+  };
+
+  const handleSendInviteToAllUnregistered = async () => {
+    const targetIds = stakeholders
+      .filter(s => s.status === 'not_registered')
+      .map(s => s.id);
+    if (targetIds.length === 0) {
+      showToast('Invites can only be sent to unregistered stakeholders.', 'error');
+      return;
+    }
+    if (sendingBulkInvites) return;
+    setSendingBulkInvites(true);
+    try {
+      const res = await api.post('/members/stakeholders/bulk-send-invite', { stakeholderIds: targetIds });
+      showToast(res.message, (res.realEmailFailedCount || 0) > 0 ? 'error' : 'success');
+      refreshAllData(true);
+    } catch (err) {
+      showToast(err.data?.error || err.response?.data?.error || err.message || 'Failed to dispatch invites.', 'error');
+    } finally {
+      setSendingBulkInvites(false);
     }
   };
 
@@ -1411,32 +2257,177 @@ export default function DashboardPage() {
   };
 
   const handleDeleteStakeholder = async s => {
-    if (
-      !window.confirm(
-        `Are you sure you want to delete stakeholder "${s.first_name} ${s.last_name}"? This action permanently removes their directory record.`
-      )
-    ) {
+    if (deletingShId === s.id) return;
+    const isNotRegistered = String(s.status || '').toLowerCase() === 'not_registered';
+    const confirmMsg = isNotRegistered
+      ? `Delete unregistered stakeholder "${s.first_name} ${s.last_name}" from the directory? Since this user has not registered yet, their record will be permanently deleted.`
+      : `Delete stakeholder "${s.first_name} ${s.last_name}" from the directory? Past consultation participation and submitted feedback records will remain preserved.`;
+    if (!window.confirm(confirmMsg)) {
       return;
     }
+    setDeletingShId(s.id);
     try {
       const res = await api.delete(`/members/stakeholders/${s.id}`);
+      if (res?.deactivated) {
+        setStakeholders(prev =>
+          prev.map(item => (item.id === s.id ? { ...item, is_active: false, status: 'inactive' } : item))
+        );
+      } else {
+        setStakeholders(prev => prev.filter(item => item.id !== s.id));
+        setSelectedShIds(prev => prev.filter(id => id !== s.id));
+      }
       showToast(res.message || 'Stakeholder deleted successfully.');
-      refreshAllData();
+      refreshAllData(true);
     } catch (err) {
-      showToast(err.response?.data?.error || err.message, 'error');
+      showToast(err.data?.error || err.response?.data?.error || err.message || 'Failed to delete stakeholder.', 'error');
+    } finally {
+      setDeletingShId(null);
+    }
+  };
+
+  // Multi-Select & Bulk Delete Handlers (Stakeholders + Managers)
+  const toggleSelectStakeholder = id => {
+    setSelectedShIds(prev => {
+      const visibleIdSet = new Set(filteredStakeholders.map(s => s.id));
+      const scoped = prev.filter(item => visibleIdSet.has(item));
+      return scoped.includes(id) ? scoped.filter(item => item !== id) : [...scoped, id];
+    });
+  };
+
+  const toggleSelectAllFilteredStakeholders = () => {
+    const visibleIds = filteredStakeholders.map(s => s.id);
+    if (visibleIds.length === 0) return;
+    const allSelected = visibleIds.every(id => effectiveSelectedShIds.includes(id));
+    if (allSelected) {
+      setSelectedShIds(prev => prev.filter(id => !visibleIds.includes(id)));
+    } else {
+      // Strictly select only the currently filtered cohort
+      setSelectedShIds(visibleIds);
+    }
+  };
+
+  const toggleSelectManager = rowKey => {
+    setSelectedManagerKeys(prev => {
+      const visibleKeySet = new Set(filteredManagers.filter(m => m.id !== user?.id).map(getManagerRowKey));
+      const scoped = prev.filter(k => visibleKeySet.has(k));
+      return scoped.includes(rowKey) ? scoped.filter(k => k !== rowKey) : [...scoped, rowKey];
+    });
+  };
+
+  const toggleSelectAllFilteredManagers = () => {
+    const selectableKeys = filteredManagers.filter(m => m.id !== user?.id).map(getManagerRowKey);
+    if (selectableKeys.length === 0) return;
+    const allSelected = selectableKeys.every(k => effectiveSelectedManagerKeys.includes(k));
+    if (allSelected) {
+      setSelectedManagerKeys(prev => prev.filter(k => !selectableKeys.includes(k)));
+    } else {
+      // Strictly select only the currently filtered managers
+      setSelectedManagerKeys(selectableKeys);
+    }
+  };
+
+  const handleDeactivateAllBeforeDelete = async () => {
+    if (!bulkDeleteConfirm || bulkDeleteConfirm.mode !== 'all') return;
+    setBulkDeleting(true);
+    try {
+      const endpoint =
+        bulkDeleteConfirm.entity === 'stakeholders'
+          ? '/members/stakeholders/bulk-delete'
+          : '/members/managers/bulk-delete';
+      const res = await api.post(endpoint, { deleteAll: true, action: 'deactivate_all' });
+      const fallbackMsg =
+        bulkDeleteConfirm.entity === 'stakeholders'
+          ? 'All stakeholders have been deactivated successfully.'
+          : 'All campaign managers have been deactivated successfully.';
+      const successMsg = res?.message || fallbackMsg;
+      showToast(successMsg);
+      refreshAllData(true);
+      setBulkDeleteConfirm(prev => (
+        prev
+          ? { ...prev, step: 'delete', deactivateSuccessMsg: successMsg }
+          : null
+      ));
+    } catch (err) {
+      showToast(err.message || 'Failed to deactivate records.', 'error');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (!bulkDeleteConfirm) return;
+    setBulkDeleting(true);
+    try {
+      if (bulkDeleteConfirm.entity === 'stakeholders') {
+        const payload = bulkDeleteConfirm.mode === 'all'
+          ? { deleteAll: true, action: 'delete_all' }
+          : { ids: effectiveSelectedShIds };
+        const res = await api.post('/members/stakeholders/bulk-delete', payload);
+        showToast(res.message);
+        setSelectedShIds([]);
+      } else {
+        const userIds = [];
+        const invitationIds = [];
+        if (bulkDeleteConfirm.mode !== 'all') {
+          for (const key of effectiveSelectedManagerKeys) {
+            if (key.startsWith('user:')) userIds.push(parseInt(key.slice(5), 10));
+            else if (key.startsWith('invite:')) invitationIds.push(parseInt(key.slice(7), 10));
+          }
+        }
+        const payload = bulkDeleteConfirm.mode === 'all'
+          ? { deleteAll: true, action: 'delete_all' }
+          : { userIds, invitationIds };
+        const res = await api.post('/members/managers/bulk-delete', payload);
+        showToast(res.message);
+        setSelectedManagerKeys([]);
+      }
+      setBulkDeleteConfirm(null);
+      refreshAllData(true);
+    } catch (err) {
+      showToast(err.message || 'Bulk delete failed.', 'error');
+    } finally {
+      setBulkDeleting(false);
     }
   };
 
   // CSV / Excel Bulk Import Handlers
+  const openBulkCsvModal = () => {
+    setCsvRawText('');
+    setCsvPreviewRows([]);
+    setUploadedFileName('');
+    setShowBulkCsvModal(true);
+  };
+
+  const closeBulkCsvModal = () => {
+    setShowBulkCsvModal(false);
+    setCsvRawText('');
+    setCsvPreviewRows([]);
+    setUploadedFileName('');
+  };
+
   const handleCsvTextChange = text => {
     setCsvRawText(text);
-    setCsvPreviewRows(parseCsvText(text));
+    const parsed = parseCsvText(text, stakeholders, orgProfile || user);
+    setCsvPreviewRows(parsed);
+    return parsed;
   };
 
   const handleCsvFileUpload = e => {
     const file = e.target.files?.[0];
     if (!file) return;
     setUploadedFileName(file.name);
+    const applyParsedAndNotify = csvText => {
+      const parsed = handleCsvTextChange(csvText);
+      const bulkEval = evaluateBulkDepartments({
+        rows: parsed.filter(r => r.isValid || r.isExistingDuplicate),
+        org: orgProfile || user,
+      });
+      if (!bulkEval.valid) {
+        showToast(bulkEval.error, 'error');
+      } else {
+        showToast(`Loaded ${file.name} successfully.`);
+      }
+    };
     const isExcel = /\.(xlsx|xls)$/i.test(file.name);
     if (isExcel) {
       const reader = new FileReader();
@@ -1447,8 +2438,7 @@ export default function DashboardPage() {
           const firstSheetName = workbook.SheetNames[0];
           const worksheet = workbook.Sheets[firstSheetName];
           const csvText = XLSX.utils.sheet_to_csv(worksheet);
-          handleCsvTextChange(csvText);
-          showToast(`Imported ${file.name} successfully.`);
+          applyParsedAndNotify(csvText);
         } catch (err) {
           console.error('Excel parse error:', err);
           showToast('Failed to parse Excel file. Please ensure it is a valid .xlsx or .xls file.', 'error');
@@ -1459,18 +2449,21 @@ export default function DashboardPage() {
       const reader = new FileReader();
       reader.onload = evt => {
         const content = evt.target?.result || '';
-        handleCsvTextChange(String(content));
+        applyParsedAndNotify(String(content));
       };
       reader.readAsText(file);
     }
+    e.target.value = '';
   };
 
   const handleDownloadSampleCsv = () => {
-    const blob = new Blob([SAMPLE_CSV_CONTENT], { type: 'text/csv;charset=utf-8;' });
+    const headerOnlyCsv =
+      'Full Name,Email id,Alternate Email Address,Contact Number,Department,Designation,Employee / Stakeholder ID,Stakeholder Category\n';
+    const blob = new Blob([headerOnlyCsv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'potentpolicy_stakeholders_sample.csv';
+    a.download = 'potentpolicy_stakeholders_template.csv';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1479,45 +2472,112 @@ export default function DashboardPage() {
     try {
       const data = [
         ['Full Name', 'Email id', 'Alternate Email Address', 'Contact Number', 'Department', 'Designation', 'Employee / Stakeholder ID', 'Stakeholder Category'],
-        ['Manjula Jain', 'manjula@ibm.in', '', '9981239128', 'Marketing', 'BDE', 'IBM0178', 'Employee'],
-        ['Rahul Kulkarni', 'rahul.kulkarni@ibm.in', 'rahul.k.work@gmail.com', '9845012303', 'Finance', 'Finance Analyst', 'IBM-EMP-1023', 'Employee'],
-        ['Divya Srinivasan', 'divya.srinivasan@ibm.in', '', '9845012304', 'Marketing', 'Marketing Lead', 'IBM-EMP-1024', 'Department Head'],
-        ['Sanjay Rao', 'sanjay.rao@ibm.in', '', '9845012305', 'Technology', 'Technical Architect', 'IBM-EMP-1025', 'Employee'],
-        ['Pooja Nair', 'pooja.nair@ibm.in', 'pooja.nair.personal@gmail.com', '9845012306', 'Learning and Development', 'Corporate Trainer', 'IBM-EMP-1026', 'Faculty'],
-        ['Kiran Shah', 'kiran.shah@ibm.in', '', '9845012307', 'Operations', 'Operations Manager', 'IBM-EMP-1027', 'Department Head'],
-        ['Vikram Desai', 'vikram.desai@ibm.in', 'v.desai.alt@outlook.com', '9845012309', 'Procurement', 'Vendor Relationship Manager', 'IBM-SUP-0012', 'Supplier'],
-        ['Mihir Joshi', 'mihir.joshi@ibm.in', '', '9845012310', 'Learning and Development', 'Graduate Trainee', 'IBM-STU-0005', 'Student']
       ];
       const ws = XLSX.utils.aoa_to_sheet(data);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Stakeholders');
-      XLSX.writeFile(wb, 'potentpolicy_stakeholders_sample.xlsx');
+      XLSX.writeFile(wb, 'potentpolicy_stakeholders_template.xlsx');
     } catch (err) {
       console.error('Excel export error:', err);
       showToast('Error generating Excel sample file.', 'error');
     }
   };
 
-  const handleConfirmCsvImport = async () => {
-    if (csvPreviewRows.length === 0) {
-      showToast('No valid stakeholder rows found to import.', 'error');
+  const executeStakeholderBulkImport = async (rowsToSend, mode = 'ignore_duplicates') => {
+    if (!rowsToSend || rowsToSend.length === 0) {
+      showToast('No stakeholder rows selected to import.', 'error');
+      return;
+    }
+    const overwriteStakeholderIds =
+      mode === 'overwrite'
+        ? new Set(
+            stakeholders
+              .filter(s => {
+                const emailSet = new Set(rowsToSend.map(r => String(r.email || '').toLowerCase().trim()));
+                const empSet = new Set(rowsToSend.map(r => String(r.employeeId || '').toUpperCase().trim()).filter(Boolean));
+                return emailSet.has(String(s.email || '').toLowerCase().trim()) || empSet.has(String(s.employee_id || '').toUpperCase().trim());
+              })
+              .map(s => Number(s.id))
+          )
+        : null;
+    const deptEval = evaluateBulkDepartments({
+      rows: rowsToSend,
+      org: orgProfile || user,
+      managers,
+      stakeholders,
+      overwriteStakeholderIds,
+    });
+    if (!deptEval.valid) {
+      showToast(deptEval.error, 'error');
       return;
     }
     setImportingCsv(true);
     try {
       const res = await api.post('/members/stakeholders/bulk', {
-        stakeholders: csvPreviewRows,
+        stakeholders: rowsToSend,
+        mode,
       });
-      showToast(res.message);
-      setShowBulkCsvModal(false);
-      setCsvRawText('');
-      setCsvPreviewRows([]);
-      refreshAllData();
+      if ((res.importedCount || 0) === 0 && (res.updatedCount || 0) === 0) {
+        const firstErr = res.errors && res.errors.length > 0 ? ` ${res.errors[0]}` : '';
+        showToast(`${res.message}${firstErr}`, 'error');
+      } else {
+        showToast(res.message);
+        setBulkDupPrompt(null);
+        closeBulkCsvModal();
+        refreshAllData(true);
+      }
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
       setImportingCsv(false);
     }
+  };
+
+  const handleConfirmCsvImport = async () => {
+    const hasUnknownDepts = (stakeholderBulkDeptEval.unknownDepts?.length || 0) > 0;
+    if (!stakeholderBulkDeptEval.valid && !hasUnknownDepts) {
+      showToast(stakeholderBulkDeptEval.error, 'error');
+      return;
+    }
+
+    const targetRows = hasUnknownDepts
+      ? eligibleMatchedStakeholderRows
+      : csvPreviewRows.filter(r => r.isValid || r.isExistingDuplicate);
+
+    const newRows = targetRows.filter(r => r.isValid);
+    const existingDupRows = targetRows.filter(r => r.isExistingDuplicate);
+    const batchDupCount = csvPreviewRows.filter(r => r.isBatchDuplicate).length;
+
+    if (csvPreviewRows.length === 0) {
+      showToast('No valid stakeholder rows found to import.', 'error');
+      return;
+    }
+    if (newRows.length === 0 && existingDupRows.length === 0) {
+      showToast(
+        hasUnknownDepts
+          ? 'No eligible stakeholder rows with allowed departments found to import.'
+          : 'All uploaded rows are repeated inside the uploaded file and cannot be imported.',
+        'error'
+      );
+      return;
+    }
+
+    const matchedDeptEval = evaluateBulkDepartments({ rows: targetRows, org: orgProfile || user });
+    if (!matchedDeptEval.valid) {
+      showToast(matchedDeptEval.error, 'error');
+      return;
+    }
+
+    if (existingDupRows.length > 0) {
+      setBulkDupPrompt({
+        entity: 'stakeholders',
+        newRows,
+        existingDupRows,
+        batchDupCount,
+      });
+      return;
+    }
+    await executeStakeholderBulkImport(newRows, 'ignore_duplicates');
   };
 
   // Campaign Questions Helpers
@@ -1624,18 +2684,20 @@ export default function DashboardPage() {
   const handlePublishCampaign = async payload => {
     setSavingCampaign(true);
     try {
+      let publishRes;
       if (editingCampaign) {
         await api.put(`/campaigns/${editingCampaign.id}`, payload);
-        await api.post(`/campaigns/${editingCampaign.id}/open`);
-        showToast('Campaign published successfully! Stakeholder consultation links are live.');
+        publishRes = await api.post(`/campaigns/${editingCampaign.id}/open`);
       } else {
-        await api.post('/campaigns', {
+        publishRes = await api.post('/campaigns', {
           ...payload,
           status: 'OPEN',
           publishNow: true,
         });
-        showToast('Campaign published successfully! Stakeholder consultation links are live.');
       }
+      showToast(
+        publishRes?.message || 'Campaign published successfully! Stakeholder consultation links are live.'
+      );
       try {
         localStorage.removeItem('potentpolicy_wizard_draft_new');
         if (editingCampaign?.id) {
@@ -1670,8 +2732,9 @@ export default function DashboardPage() {
           title: res.campaign.title,
           description: res.campaign.description || '',
           objectives: res.campaign.objectives || '',
-          openingDate: res.campaign.opening_date ? res.campaign.opening_date.slice(0, 10) : '',
-          closingDate: res.campaign.closing_date ? res.campaign.closing_date.slice(0, 10) : '',
+          openingDate: res.campaign.opening_date ? formatIstDatePart(res.campaign.opening_date) : '',
+          closingDate: res.campaign.closing_date ? formatIstDatePart(res.campaign.closing_date) : '',
+          closingTime: res.campaign.closing_date ? formatIstTimePart(res.campaign.closing_date) : '',
           questions: (res.questions || []).map(q => q.question_text),
         });
         setShowEditCampaignModal(true);
@@ -1687,12 +2750,16 @@ export default function DashboardPage() {
       const formattedQuestions = campaignForm.questions
         .filter(q => q.trim().length > 0)
         .map(q => ({ text: q }));
+      const combinedClosing =
+        campaignForm.closingDate && campaignForm.closingTime
+          ? `${campaignForm.closingDate}T${campaignForm.closingTime}`
+          : campaignForm.closingDate;
       await api.put(`/campaigns/${editingCampaign.id}`, {
         title: campaignForm.title,
         description: campaignForm.description,
         objectives: campaignForm.objectives,
         openingDate: campaignForm.openingDate,
-        closingDate: campaignForm.closingDate,
+        closingDate: combinedClosing,
         questions: formattedQuestions,
       });
       showToast('Campaign updated successfully.');
@@ -1774,16 +2841,8 @@ export default function DashboardPage() {
     }
   };
 
-  // Delete Campaign Modal with Deletion Reason
+  // Delete Campaign Modal (Drafts delete permanently; Managers send email request to Admin for Active/Completed campaigns; Admin soft-deletes)
   const openDeleteCampaignModal = c => {
-    const isManagerOnly = !isAdmin;
-    if (isManagerOnly && (c.response_count > 0 || c.status === 'CLOSED')) {
-      showToast(
-        'Campaigns with submitted responses or closed status require Administrator governance to delete.',
-        'error'
-      );
-      return;
-    }
     setDeletingCampaign(c);
     setDeletionReason('');
     setShowDeleteCampaignModal(true);
@@ -1792,25 +2851,54 @@ export default function DashboardPage() {
   const handleConfirmDeleteCampaign = async e => {
     e.preventDefault();
     if (!deletingCampaign) return;
+    const isDraft = deletingCampaign.status === 'DRAFT';
+    const isManagerDeletionRequest = !isAdmin && (deletingCampaign.status === 'OPEN' || deletingCampaign.status === 'CLOSED');
+
+    if (isManagerDeletionRequest) {
+      setSendingDeletionRequest(true);
+      try {
+        const res = await api.post(`/campaigns/${deletingCampaign.id}/request-deletion`, {
+          reason: deletionReason.trim(),
+        });
+        showToast(res.message || `Deletion request for ${deletingCampaign.campaign_code} sent to Administrator via mail.`);
+        setShowDeleteCampaignModal(false);
+        setDeletingCampaign(null);
+        refreshAllData(true);
+      } catch (err) {
+        showToast(err.message || 'Failed to send deletion request.', 'error');
+      } finally {
+        setSendingDeletionRequest(false);
+      }
+      return;
+    }
+
     try {
-      const res = await api.del(`/campaigns/${deletingCampaign.id}`, {
-        deletionReason: deletionReason.trim() || 'Removed via governance dashboard',
-      });
+      const res = await api.del(
+        `/campaigns/${deletingCampaign.id}`,
+        isDraft ? undefined : { deletionReason: deletionReason.trim() || 'Removed via governance dashboard' }
+      );
+      if (res?.permanentlyDeleted) {
+        setCampaigns(prev => prev.filter(item => item.id !== deletingCampaign.id));
+      }
       showToast(res.message);
       setShowDeleteCampaignModal(false);
       setDeletingCampaign(null);
-      refreshAllData();
+      refreshAllData(true);
     } catch (err) {
       showToast(err.message, 'error');
     }
   };
 
-  // Revert Deleted Campaign Back to Draft (Administrator Privilege)
-  const handleConfirmRevertToDraft = async (clearHistoricalData = false) => {
-    if (!revertingCampaign) return;
-    setRevertingLoading(true);
+  // Revert Campaign Back to Draft (shared handler for analyzed immediate revert & unanalyzed discard confirmation)
+  const executeRevertToDraft = async (campaign, clearHistoricalData = true) => {
+    if (!campaign || revertingCampaignId || revertingMode) return;
+    setRevertingCampaignId(campaign.id);
+    setRevertingMode(clearHistoricalData ? 'clear' : 'keep');
     try {
-      const res = await api.post(`/campaigns/${revertingCampaign.id}/revert-draft`, { clearHistoricalData });
+      const res = await api.post(`/campaigns/${campaign.id}/revert-draft`, { clearHistoricalData });
+      try {
+        localStorage.removeItem(`potentpolicy_wizard_draft_edit_${campaign.id}`);
+      } catch (_) {}
       showToast(res.message || 'Campaign successfully reverted back to DRAFT.', 'success');
       setShowRevertModal(false);
       setRevertingCampaign(null);
@@ -1819,7 +2907,77 @@ export default function DashboardPage() {
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
-      setRevertingLoading(false);
+      setRevertingCampaignId(null);
+      setRevertingMode(null);
+    }
+  };
+
+  const handleRequestRevertToDraft = campaign => {
+    if (!campaign || revertingCampaignId || revertingMode) return;
+    if (campaign.analysis_ran_at) {
+      executeRevertToDraft(campaign, true);
+      return;
+    }
+    setRevertingCampaign(campaign);
+    setShowRevertModal(true);
+  };
+
+  const handleConfirmRevertToDraft = (clearHistoricalData = true) => {
+    executeRevertToDraft(revertingCampaign, clearHistoricalData);
+  };
+
+  // Unified Campaign Access & Ownership Controls (Admin Only)
+  const openPermModal = c => {
+    setPermCampaign(c);
+    setAccessOwnerId(c.created_by ? String(c.created_by) : '');
+    setAccessReason('');
+    const currentAllowed = Array.isArray(c.allowed_editors) ? c.allowed_editors.map(Number) : [];
+    setPermManagerIds(currentAllowed);
+    setShowPermModal(true);
+  };
+
+  const handleTogglePermManager = managerId => {
+    const numericId = Number(managerId);
+    setPermManagerIds(prev =>
+      prev.includes(numericId) ? prev.filter(id => id !== numericId) : [...prev, numericId]
+    );
+  };
+
+  const handleSaveCampaignPermissions = async e => {
+    e.preventDefault();
+    if (!permCampaign) return;
+    setSavingPerms(true);
+    try {
+      const targetOwnerId = accessOwnerId ? parseInt(accessOwnerId, 10) : permCampaign.created_by;
+      const ownerChanged =
+        (permCampaign.status === 'OPEN' || permCampaign.status === 'DRAFT') &&
+        targetOwnerId &&
+        targetOwnerId !== permCampaign.created_by;
+
+      if (ownerChanged) {
+        await api.patch(`/campaigns/${permCampaign.id}/reassign`, {
+          newManagerId: targetOwnerId,
+          reason: accessReason.trim(),
+        });
+      }
+
+      const cleanPeerIds = permManagerIds.filter(id => id !== targetOwnerId);
+      await api.put(`/campaigns/${permCampaign.id}/edit-permissions`, {
+        managerIds: cleanPeerIds,
+      });
+
+      showToast(
+        ownerChanged
+          ? 'Campaign ownership reassigned and peer edit access updated.'
+          : `Campaign edit access updated (${cleanPeerIds.length} peer editor${cleanPeerIds.length === 1 ? '' : 's'}).`
+      );
+      setShowPermModal(false);
+      setPermCampaign(null);
+      refreshAllData(true);
+    } catch (err) {
+      showToast(err.message || 'Failed to update campaign access & ownership.', 'error');
+    } finally {
+      setSavingPerms(false);
     }
   };
 
@@ -1840,7 +2998,7 @@ export default function DashboardPage() {
     }
   };
 
-  const openResponsesView = async (campId, page = 1) => {
+  const openResponsesView = async (campId, page = 1, limit = responsesPageSize) => {
     setLoadingResponses(true);
     setShowResponsesModal(true);
     setResponsesPage(page);
@@ -1848,7 +3006,7 @@ export default function DashboardPage() {
     setResponsesFilterQ('all');
     setResponsesSearchText('');
     try {
-      const res = await api.get(`/campaigns/${campId}/responses?page=${page}&limit=100`);
+      const res = await api.get(`/campaigns/${campId}/responses?page=${page}&limit=${limit}`);
       setResponsesData(res);
       setLoadingResponses(false);
     } catch (err) {
@@ -1864,7 +3022,7 @@ export default function DashboardPage() {
       await api.delete(`/campaigns/${responsesData.campaign.id}/responses/${deletingResponse.id}`);
       showToast('Response deleted successfully.', 'success');
       setDeletingResponse(null);
-      await openResponsesView(responsesData.campaign.id, responsesPage);
+      await openResponsesView(responsesData.campaign.id, responsesPage, responsesPageSize);
       refreshAllData();
     } catch (err) {
       showToast(err.message, 'error');
@@ -1880,7 +3038,7 @@ export default function DashboardPage() {
       await api.delete(`/campaigns/${responsesData.campaign.id}/responses`);
       showToast('All responses for this campaign have been deleted.', 'success');
       setShowDeleteAllResponsesModal(false);
-      await openResponsesView(responsesData.campaign.id, 1);
+      await openResponsesView(responsesData.campaign.id, 1, responsesPageSize);
       refreshAllData();
     } catch (err) {
       showToast(err.message, 'error');
@@ -1889,19 +3047,75 @@ export default function DashboardPage() {
     }
   };
 
+  const handleCommitLocalDraftToDb = async () => {
+    if (!localDraftInfo?.rawPayload) return;
+    const p = localDraftInfo.rawPayload;
+    setSavingCampaign(true);
+    try {
+      await api.post('/campaigns', {
+        title: (p.title || '').trim() || 'Untitled Consultation Campaign',
+        description: p.description || '',
+        objectives: p.objectives || '',
+        additionalInstructions: p.additionalInstructions || '',
+        openingDate: p.openingDate || undefined,
+        closingDate: p.closingDate || undefined,
+        questions: Array.isArray(p.questions) ? p.questions : [],
+        stakeholderIds: Array.isArray(p.selectedStakeholderIds) ? p.selectedStakeholderIds : [],
+        participantDeliveryModes: p.participantDeliveryModes || {},
+        status: 'DRAFT',
+        publishNow: false,
+        reviewCompleted: Boolean(p.reachedReview || p.currentStep === 4),
+      });
+      try {
+        localStorage.removeItem('potentpolicy_wizard_draft_new');
+      } catch {}
+      setLocalDraftInfo(null);
+      showToast('Draft saved to Consultations & Drafts.');
+      refreshAllData(true);
+    } catch (err) {
+      showToast(err.message || 'Failed to save draft.', 'error');
+    } finally {
+      setSavingCampaign(false);
+    }
+  };
+
   const safeNavigate = (targetView, action = null) => {
+    if (action !== 'logout' && targetView === activeView) {
+      return;
+    }
     if (activeView === 'create_campaign') {
       let hasDraft = false;
       try {
-        hasDraft = Boolean(localStorage.getItem('potentpolicy_campaign_wizard_draft_v1') || editingCampaign);
+        const editKey = editingCampaign?.id ? `potentpolicy_wizard_draft_edit_${editingCampaign.id}` : null;
+        hasDraft = Boolean(
+          wizardApiRef.current?.hasUnsavedChanges() ||
+          editingCampaign ||
+          localStorage.getItem('potentpolicy_wizard_draft_new') ||
+          (editKey && localStorage.getItem(editKey)) ||
+          localStorage.getItem('potentpolicy_campaign_wizard_draft_v1')
+        );
       } catch (e) {
-        hasDraft = Boolean(editingCampaign);
+        hasDraft = Boolean(wizardApiRef.current?.hasUnsavedChanges() || editingCampaign);
       }
       if (hasDraft) {
         setPendingNav(action ? { action } : { view: targetView });
         setShowNavWarningModal(true);
         return;
       }
+    }
+    if (activeView === 'personal_profile' && isEditingPersonalRef.current) {
+      if (hasUnsavedPersonalChanges()) {
+        setProfileNavWarning({ type: 'personal', view: targetView, action });
+        return;
+      }
+      resetPersonalEditState();
+    }
+    if (activeView === 'profile' && isEditingOrgRef.current) {
+      if (hasUnsavedOrgChanges()) {
+        setProfileNavWarning({ type: 'org', view: targetView, action });
+        return;
+      }
+      resetOrgEditState();
     }
     if (action === 'logout') {
       logout();
@@ -1912,24 +3126,357 @@ export default function DashboardPage() {
     setActiveView(targetView);
   };
 
+  const openChangePasswordModal = () => {
+    setChangePwdForm({ newPassword: '', confirmPassword: '' });
+    setShowChangeNewPwd(false);
+    setShowChangeConfirmPwd(false);
+    setChangePwdError('');
+    setChangePwdSuccess('');
+    setShowChangePwdModal(true);
+  };
+
+  const handleSubmitChangePassword = async e => {
+    e.preventDefault();
+    setChangePwdError('');
+    if (!changePwdForm.newPassword || changePwdForm.newPassword.length < 8) {
+      setChangePwdError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (
+      !/[A-Z]/.test(changePwdForm.newPassword) ||
+      !/\d/.test(changePwdForm.newPassword) ||
+      !/[!@#$%^&*]/.test(changePwdForm.newPassword)
+    ) {
+      setChangePwdError(
+        'Password must contain at least 1 uppercase letter, 1 number, and 1 special character (!@#$%^&*).'
+      );
+      return;
+    }
+    if (changePwdForm.newPassword !== changePwdForm.confirmPassword) {
+      setChangePwdError('Passwords do not match.');
+      return;
+    }
+    setChangingPwd(true);
+    try {
+      const res = await api.post('/auth/change-password', {
+        newPassword: changePwdForm.newPassword,
+        confirmPassword: changePwdForm.confirmPassword,
+      });
+      setChangePwdSuccess(res.message || 'Password updated successfully.');
+      showToast(res.message || 'Password updated successfully.');
+    } catch (err) {
+      setChangePwdError(err.message || 'Failed to update password.');
+    } finally {
+      setChangingPwd(false);
+    }
+  };
+
+  const openDeleteAccountModal = async () => {
+    setDeleteAccountMode(null);
+    setTransferManagerId('');
+    setNewAdminForm({
+      firstName: '',
+      lastName: '',
+      email: '',
+      phone: '',
+      department: configuredDepartments[0] || '',
+      designation: '',
+    });
+    setPendingAdminTransfer(null);
+    setDeleteAccountError('');
+    setTransferSuccessState(null);
+    setLogoutCountdown(null);
+    setShowDeleteAccountModal(true);
+
+    if (isAdmin) {
+      try {
+        const res = await api.get('/auth/admin/pending-transfer');
+        if (res?.pendingTransfer) {
+          setPendingAdminTransfer(res.pendingTransfer);
+          setDeleteAccountMode('pending_verification');
+        }
+      } catch {
+        // Non-blocking check
+      }
+    }
+  };
+
+  const handleCancelPendingTransfer = async () => {
+    setDeleteAccountError('');
+    setDeleteAccountLoading(true);
+    try {
+      const res = await api.delete('/auth/admin/pending-transfer');
+      setPendingAdminTransfer(null);
+      setDeleteAccountMode(null);
+      showToast(res.message || 'Pending transfer cancelled.');
+    } catch (err) {
+      setDeleteAccountError(err.message || 'Failed to cancel pending transfer.');
+    } finally {
+      setDeleteAccountLoading(false);
+    }
+  };
+
+  const closeDeleteAccountModal = () => {
+    if (deleteAccountLoading || logoutCountdown !== null) return;
+    setShowDeleteAccountModal(false);
+  };
+
+  const handleDeleteManagerAccount = async () => {
+    setDeleteAccountError('');
+    setDeleteAccountLoading(true);
+    try {
+      const res = await api.delete('/auth/account/manager');
+      suppressFocusRefreshRef.current = true;
+      setShowDeleteAccountModal(false);
+      showToast(res.message || 'Account deleted successfully.');
+      logout();
+    } catch (err) {
+      setDeleteAccountError(err.message || 'Failed to delete account.');
+    } finally {
+      setDeleteAccountLoading(false);
+    }
+  };
+
+  const handleTransferToManager = async e => {
+    e.preventDefault();
+    if (!transferManagerId) {
+      setDeleteAccountError('Select an active Campaign Manager.');
+      return;
+    }
+    setDeleteAccountError('');
+    setDeleteAccountLoading(true);
+    try {
+      const res = await api.post('/auth/admin/transfer-and-delete', {
+        targetManagerId: Number(transferManagerId),
+      });
+      suppressFocusRefreshRef.current = true;
+      if (res.activityLog) {
+        setActivities(prev => [res.activityLog, ...prev]);
+      }
+      setTransferSuccessState({
+        message: res.message || 'Admin changed successfully.',
+        newAdmin: res.newAdmin || null,
+      });
+      setLogoutCountdown(5);
+      showToast(res.message || 'Admin changed successfully.');
+    } catch (err) {
+      setDeleteAccountError(err.message || 'Failed to transfer ownership.');
+    } finally {
+      setDeleteAccountLoading(false);
+    }
+  };
+
+  const handleCreateAndTransferAdmin = async e => {
+    e.preventDefault();
+    setDeleteAccountError('');
+    if (
+      !newAdminForm.firstName.trim() ||
+      !newAdminForm.lastName.trim() ||
+      !newAdminForm.email.trim() ||
+      !newAdminForm.department.trim()
+    ) {
+      setDeleteAccountError('Please fill in First Name, Last Name, Official Email, and Department.');
+      return;
+    }
+    const cleanEmail = newAdminForm.email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setDeleteAccountError('Enter a valid official email address.');
+      return;
+    }
+    const domainChk = validateOrgEmailDomain(
+      cleanEmail,
+      orgProfile?.domain || user?.domain,
+      orgProfile?.name || user?.orgName,
+      'Admin'
+    );
+    if (!domainChk.valid) {
+      setDeleteAccountError(domainChk.error);
+      return;
+    }
+    const cleanPhone = (newAdminForm.phone || '').trim();
+    if (cleanPhone && !/^\d{10}$/.test(cleanPhone)) {
+      setDeleteAccountError('Contact phone must be a valid 10-digit number.');
+      return;
+    }
+    const deptEval = evaluateManualDepartment({
+      department: newAdminForm.department.trim(),
+      org: orgProfile || user,
+    });
+    if (!deptEval.valid) {
+      setDeleteAccountError(deptEval.error);
+      return;
+    }
+    setDeleteAccountLoading(true);
+    try {
+      const res = await api.post('/auth/admin/create-and-transfer', {
+        ...newAdminForm,
+        email: cleanEmail,
+        phone: cleanPhone,
+        department: deptEval.canonicalDepartment || newAdminForm.department.trim(),
+      });
+      if (res.activityLog) {
+        setActivities(prev => [res.activityLog, ...prev]);
+      }
+      if (res.pending && res.pendingTransfer) {
+        setPendingAdminTransfer(res.pendingTransfer);
+        setDeleteAccountMode('pending_verification');
+        showToast(res.message || 'Verification link sent. Your account stays active until verified.');
+      } else {
+        suppressFocusRefreshRef.current = true;
+        setTransferSuccessState({
+          message: res.message || 'Admin changed successfully.',
+          newAdmin: res.newAdmin || null,
+        });
+        setLogoutCountdown(5);
+        showToast(res.message || 'Admin changed successfully.');
+      }
+    } catch (err) {
+      setDeleteAccountError(err.message || 'Failed to transfer ownership.');
+    } finally {
+      setDeleteAccountLoading(false);
+    }
+  };
+
+  const handleDeleteOrgAndAdmin = async () => {
+    setDeleteAccountError('');
+    setDeleteAccountLoading(true);
+    try {
+      const res = await api.delete('/auth/admin/delete-organisation');
+      suppressFocusRefreshRef.current = true;
+      setShowDeleteAccountModal(false);
+      showToast(res.message || 'Organisation and account deleted.');
+      logout();
+    } catch (err) {
+      setDeleteAccountError(err.message || 'Failed to delete organisation.');
+    } finally {
+      setDeleteAccountLoading(false);
+    }
+  };
+
   const handleSaveProfile = async e => {
     e.preventDefault();
+    const cleanPhone = (profileForm.phone || '').trim();
+    if (cleanPhone && !/^\d{10}$/.test(cleanPhone)) {
+      showToast('Contact phone must be a valid 10-digit number.', 'error');
+      return;
+    }
+    const deptEval = evaluateManualDepartment({
+      department: profileForm.department?.trim() || '',
+      org: orgProfile || user,
+    });
+    if (!deptEval.valid) {
+      showToast(deptEval.error, 'error');
+      return;
+    }
+    const resolvedDept = deptEval.canonicalDepartment || profileForm.department;
+    const currentEmail = (user?.email || '').toLowerCase().trim();
+    const targetEmail = (profileForm.email || currentEmail).toLowerCase().trim();
+
+    if (isAdmin && targetEmail !== currentEmail) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+        showToast('Please enter a valid new official email address.', 'error');
+        return;
+      }
+      setSavingProfile(true);
+      try {
+        const res = await api.post('/auth/profile/request-email-otp', { newEmail: targetEmail });
+        setPendingNewEmail(targetEmail);
+        setEmailOtpCode('');
+        setEmailOtpError('');
+        setEmailOtpCooldown(60);
+        setShowEmailOtpModal(true);
+        showToast(res.message || `OTP sent to ${targetEmail}`);
+      } catch (err) {
+        showToast(err.message || 'Failed to send verification OTP.', 'error');
+      } finally {
+        setSavingProfile(false);
+      }
+      return;
+    }
+
     setSavingProfile(true);
     try {
-      const res = await api.put('/auth/profile', profileForm);
+      const payload = {
+        ...profileForm,
+        phone: cleanPhone,
+        department: resolvedDept,
+      };
+      const res = await api.put('/auth/profile', payload);
       updateUser({
         firstName: profileForm.firstName,
         lastName: profileForm.lastName,
-        department: profileForm.department,
+        department: res.department || resolvedDept,
         designation: profileForm.designation,
-        phone: profileForm.phone,
+        phone: cleanPhone,
       });
+      isEditingPersonalRef.current = false;
       setIsEditingPersonal(false);
       showToast(res.message);
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleVerifyEmailChangeOtp = async e => {
+    e.preventDefault();
+    if (!emailOtpCode.trim() || emailOtpCode.trim().length !== 6) {
+      setEmailOtpError('Please enter the 6-digit OTP sent to your new email address.');
+      return;
+    }
+    setVerifyingEmailOtp(true);
+    setEmailOtpError('');
+    try {
+      const res = await api.post('/auth/profile/verify-email-change', {
+        newEmail: pendingNewEmail,
+        otp: emailOtpCode.trim(),
+        firstName: profileForm.firstName,
+        lastName: profileForm.lastName,
+        department: profileForm.department,
+        designation: profileForm.designation,
+        phone: profileForm.phone,
+      });
+      if (res.token && res.user) {
+        login(res.token, res.user);
+      }
+      if (res.organisation) {
+        setOrgProfile(prev => (prev ? { ...prev, ...res.organisation } : res.organisation));
+        if (!isEditingOrgRef.current) {
+          setOrgForm(prev => ({
+            ...prev,
+            domain: res.organisation.domain ?? prev.domain,
+            contactEmail: res.organisation.contactEmail ?? prev.contactEmail,
+          }));
+        }
+      }
+      fetchOrgProfile();
+      setShowEmailOtpModal(false);
+      isEditingPersonalRef.current = false;
+      setIsEditingPersonal(false);
+      setPendingNewEmail('');
+      setEmailOtpCode('');
+      showToast(
+        res.domainChanged && res.organisation?.domain
+          ? `Official email verified! Organisation domain updated to ${res.organisation.domain}.`
+          : (res.message || 'Email verified and profile updated!')
+      );
+    } catch (err) {
+      setEmailOtpError(err.message || 'Invalid or expired OTP.');
+    } finally {
+      setVerifyingEmailOtp(false);
+    }
+  };
+
+  const handleResendEmailChangeOtp = async () => {
+    if (emailOtpCooldown > 0 || !pendingNewEmail) return;
+    setEmailOtpError('');
+    try {
+      const res = await api.post('/auth/profile/request-email-otp', { newEmail: pendingNewEmail });
+      setEmailOtpCooldown(60);
+      showToast(res.message || `New OTP sent to ${pendingNewEmail}`);
+    } catch (err) {
+      setEmailOtpError(err.message || 'Failed to resend OTP.');
     }
   };
 
@@ -1947,16 +3494,86 @@ export default function DashboardPage() {
     reader.readAsDataURL(file);
   };
 
+  const appendCustomOrgDepartments = (rawInput, existingList, deptTotal) => {
+    const candidates = String(rawInput || '')
+      .split(',')
+      .map(s => s.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (candidates.length === 0) return { nextList: existingList, addedCount: 0, error: null };
+
+    const seen = new Set(existingList.map(d => d.toLowerCase()));
+    const nextList = [...existingList];
+    let addedCount = 0;
+
+    for (const item of candidates) {
+      const key = item.toLowerCase();
+      if (seen.has(key)) continue;
+      if (deptTotal > 0 && nextList.length >= deptTotal) {
+        return {
+          nextList,
+          addedCount,
+          error: `Departments (${nextList.length}) cannot exceed Number of Departments (${deptTotal}).`,
+        };
+      }
+      seen.add(key);
+      nextList.push(item);
+      addedCount++;
+    }
+    return { nextList, addedCount, error: null };
+  };
+
   const handleSaveOrgProfile = async e => {
     e.preventDefault();
+    const cleanPostal = (orgForm.postalCode || '').trim();
+    if (cleanPostal && !/^\d{4,10}$/.test(cleanPostal)) {
+      showToast('Postal / ZIP Code must contain only numbers (4–10 digits).', 'error');
+      return;
+    }
+    const cleanOrgPhone = (orgForm.contactNumber || '').trim();
+    if (cleanOrgPhone && !/^\d{10}$/.test(cleanOrgPhone)) {
+      showToast('Official contact number must be a valid 10-digit number.', 'error');
+      return;
+    }
+    const deptTotal = parseInt(orgForm.departmentCount, 10) || 0;
+    let effectiveDepartments = Array.isArray(orgForm.primaryDepartments) ? [...orgForm.primaryDepartments] : [];
+    if (customOrgDept.trim()) {
+      const merged = appendCustomOrgDepartments(customOrgDept, effectiveDepartments, deptTotal);
+      if (merged.error) {
+        showToast(merged.error, 'error');
+        return;
+      }
+      effectiveDepartments = merged.nextList;
+    }
+
+    const primaryCount = effectiveDepartments.length;
+    if (deptTotal < 1) {
+      showToast('Number of Departments must be at least 1.', 'error');
+      return;
+    }
+    if (primaryCount < 1) {
+      showToast('Please configure at least one department.', 'error');
+      return;
+    }
+    if (primaryCount > deptTotal) {
+      showToast(
+        `Departments (${primaryCount}) cannot exceed Number of Departments (${deptTotal}). Remove ${primaryCount - deptTotal} department(s) or increase Number of Departments.`,
+        'error'
+      );
+      return;
+    }
+
     setSavingOrgProfile(true);
     try {
       const res = await api.put('/organisation/profile', {
         ...orgForm,
+        primaryDepartments: effectiveDepartments,
+        primaryDepartmentCount: effectiveDepartments.length,
         logo: orgForm.logoUrl,
       });
+      setCustomOrgDept('');
       const o = res.organisation;
       setOrgProfile(o);
+      setOrgForm(buildOrgFormFromProfile(o));
       updateUser({
         orgName: o.name,
         displayName: o.displayName,
@@ -1973,9 +3590,12 @@ export default function DashboardPage() {
         size: o.size,
         employeeCount: o.employeeCount,
         departmentCount: o.departmentCount,
+        primaryDepartmentCount: o.primaryDepartmentCount,
+        primaryDepartments: o.primaryDepartments,
         branchCount: o.branchCount,
         organisationStructure: o.organisationStructure,
       });
+      isEditingOrgRef.current = false;
       setIsEditingOrg(false);
       showToast(res.message || 'Organisation profile updated successfully.');
     } catch (err) {
@@ -1983,6 +3603,12 @@ export default function DashboardPage() {
     } finally {
       setSavingOrgProfile(false);
     }
+  };
+
+  const handleOpenGetAnalysis = campaignId => {
+    setSelectedAnalysisCampaignId(campaignId);
+    setAnalysisTrigger({ campaignId: Number(campaignId), nonce: Date.now() });
+    setActiveView('analysis');
   };
 
   // Quick-Cohort Selection Helpers (used in both Create Campaign & Participant Picker)
@@ -2004,7 +3630,8 @@ export default function DashboardPage() {
 
   const managerMenuItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'my_campaigns', label: 'My Campaigns', icon: FolderKanban, badge: campaigns.length },
+    { id: 'my_campaigns', label: 'My Campaigns', icon: FolderKanban, badge: campaigns.filter(c => c.created_by === user?.id).length },
+    { id: 'analysis', label: 'Analysis', icon: BarChart3 },
     { id: 'personal_profile', label: 'Profile', icon: User },
   ];
 
@@ -2597,6 +4224,25 @@ export default function DashboardPage() {
                                 ) : (
                                   <strong>0 Recorded</strong>
                                 )}
+                                {c.status === 'CLOSED' && (
+                                  <button
+                                    type="button"
+                                    className="dash-btn-secondary dash-btn-sm"
+                                    style={{
+                                      padding: '0.15rem 0.5rem',
+                                      fontSize: '0.74rem',
+                                      fontWeight: 700,
+                                      marginLeft: '0.35rem',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '0.25rem',
+                                    }}
+                                    onClick={() => handleOpenGetAnalysis(c.id)}
+                                    title="Run NLP analysis and view consultation insights"
+                                  >
+                                    <BarChart3 size={12} /> Get Analysis
+                                  </button>
+                                )}
                               </span>
                             </div>
 
@@ -2760,11 +4406,30 @@ export default function DashboardPage() {
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {managers.filter(m => m.id !== user?.id).length > 0 && (
+                    <button
+                      type="button"
+                      className="dash-btn-secondary"
+                      style={{ color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.35)' }}
+                      onClick={() =>
+                        setBulkDeleteConfirm({
+                          entity: 'managers',
+                          mode: 'all',
+                          step: 'deactivate',
+                          deactivateSuccessMsg: '',
+                          count: managers.filter(m => m.id !== user?.id).length,
+                        })
+                      }
+                      title="Delete all Campaign Managers and pending invitations"
+                    >
+                      <Trash2 size={15} /> Delete All
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="dash-btn-secondary"
-                    onClick={() => setShowBulkManagerCsvModal(true)}
+                    onClick={openBulkManagerCsvModal}
                   >
                     <Upload size={15} /> Bulk Import (CSV / Excel)
                   </button>
@@ -2832,10 +4497,87 @@ export default function DashboardPage() {
                 </select>
               </div>
 
-              <div className="dash-table-wrap">
+              <div className="dash-table-wrap" style={{ overflow: 'hidden' }}>
+                {effectiveSelectedManagerKeys.length > 0 && (
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '0.6rem 1rem',
+                    background: 'rgba(194, 65, 12, 0.06)',
+                    borderBottom: '1px solid var(--border-color)',
+                    fontSize: '0.82rem',
+                    flexWrap: 'wrap',
+                    gap: '0.5rem'
+                  }}>
+                    <span>
+                      <strong>{effectiveSelectedManagerKeys.length}</strong> campaign manager{effectiveSelectedManagerKeys.length === 1 ? '' : 's'} selected
+                      {filteredManagers.length < managers.length && (
+                        <span style={{ color: 'var(--text-muted)', marginLeft: '0.35rem' }}>
+                          (filtered view: {filteredManagers.length} of {managers.length})
+                        </span>
+                      )}
+                    </span>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="dash-btn-secondary dash-btn-sm"
+                        style={{
+                          color: '#ef4444',
+                          borderColor: 'rgba(239, 68, 68, 0.45)',
+                          background: 'rgba(239, 68, 68, 0.06)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.35rem',
+                        }}
+                        onClick={() =>
+                          setBulkDeleteConfirm({
+                            entity: 'managers',
+                            mode: 'selected',
+                            count: effectiveSelectedManagerKeys.length,
+                          })
+                        }
+                      >
+                        <Trash2 size={12} /> Delete Selected ({effectiveSelectedManagerKeys.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedManagerKeys([])}
+                        style={{ background: 'none', border: 'none', color: 'var(--brand-accent)', fontWeight: 600, cursor: 'pointer', fontSize: '0.8rem' }}
+                      >
+                        Clear selection
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div
+                  className={`dash-table-scroll${
+                    filteredManagers.length > DIRECTORY_SCROLL_ROW_THRESHOLD ? ' dash-table-scroll--active' : ''
+                  }`}
+                >
                 <table className="dash-table">
                   <thead>
                     <tr>
+                      <th style={{ width: '40px', textAlign: 'center' }}>
+                        {(() => {
+                          const selectableKeys = filteredManagers.filter(m => m.id !== user?.id).map(getManagerRowKey);
+                          const allSelected = selectableKeys.length > 0 && selectableKeys.every(k => effectiveSelectedManagerKeys.includes(k));
+                          const someSelected = selectableKeys.some(k => effectiveSelectedManagerKeys.includes(k));
+                          return (
+                            <input
+                              type="checkbox"
+                              disabled={selectableKeys.length === 0}
+                              checked={allSelected}
+                              ref={el => {
+                                if (el) el.indeterminate = someSelected && !allSelected;
+                              }}
+                              onChange={toggleSelectAllFilteredManagers}
+                              title={`Select all ${selectableKeys.length} filtered manager(s)`}
+                              style={{ width: '16px', height: '16px', accentColor: 'var(--brand-accent)', cursor: 'pointer' }}
+                            />
+                          );
+                        })()}
+                      </th>
                       <th>Full Name</th>
                       <th>Contact Number</th>
                       <th>Official Email</th>
@@ -2849,22 +4591,36 @@ export default function DashboardPage() {
                   <tbody>
                     {loadingMembers ? (
                       <tr>
-                        <td colSpan={8} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
+                        <td colSpan={9} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
                           Loading Campaign Managers...
                         </td>
                       </tr>
                     ) : filteredManagers.length === 0 ? (
                       <tr>
-                        <td colSpan={8} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
+                        <td colSpan={9} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
                           No Campaign Managers match the current search or filter criteria.
                         </td>
                       </tr>
                     ) : (
-                      filteredManagers.map(m => (
-                        <tr key={m.id || m.email}>
+                      filteredManagers.map(m => {
+                        const rowKey = getManagerRowKey(m);
+                        const isSelf = m.id === user?.id;
+                        const isChecked = !isSelf && effectiveSelectedManagerKeys.includes(rowKey);
+                        return (
+                        <tr key={m.id || m.email} style={isChecked ? { background: 'rgba(194, 65, 12, 0.05)' } : undefined}>
+                          <td style={{ textAlign: 'center' }}>
+                            {!isSelf && (
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleSelectManager(rowKey)}
+                                style={{ width: '16px', height: '16px', accentColor: 'var(--brand-accent)', cursor: 'pointer' }}
+                              />
+                            )}
+                          </td>
                           <td>
                             <div style={{ fontWeight: '700' }}>
-                              {m.first_name} {m.last_name}
+                              {[m.first_name, m.last_name && m.last_name !== '-' ? m.last_name : ''].filter(Boolean).join(' ')}
                             </div>
                           </td>
                           <td>
@@ -3003,10 +4759,12 @@ export default function DashboardPage() {
                             </div>
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
+                </div>
               </div>
             </div>
           )}
@@ -3024,11 +4782,54 @@ export default function DashboardPage() {
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {(() => {
+                    const notRegCount = stakeholders.filter(s => s.status === 'not_registered').length;
+                    if (notRegCount === 0) return null;
+                    return (
+                      <button
+                        type="button"
+                        className="dash-btn-secondary"
+                        disabled={sendingBulkInvites}
+                        onClick={handleSendInviteToAllUnregistered}
+                        style={{
+                          color: '#ea580c',
+                          borderColor: 'rgba(234, 88, 12, 0.45)',
+                          background: 'rgba(234, 88, 12, 0.06)',
+                          cursor: sendingBulkInvites ? 'not-allowed' : 'pointer',
+                        }}
+                        title="Send registration verification invites to all not-registered stakeholders"
+                      >
+                        <Send size={15} />{' '}
+                        {sendingBulkInvites
+                          ? 'Sending Invites...'
+                          : `Send Invite to All (${notRegCount})`}
+                      </button>
+                    );
+                  })()}
+                  {stakeholders.length > 0 && (
+                    <button
+                      type="button"
+                      className="dash-btn-secondary"
+                      style={{ color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.35)' }}
+                      onClick={() =>
+                        setBulkDeleteConfirm({
+                          entity: 'stakeholders',
+                          mode: 'all',
+                          step: 'deactivate',
+                          deactivateSuccessMsg: '',
+                          count: stakeholders.length,
+                        })
+                      }
+                      title="Deactivate and delete all stakeholders in the directory"
+                    >
+                      <Trash2 size={15} /> Delete All ({stakeholders.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="dash-btn-secondary"
-                    onClick={() => setShowBulkCsvModal(true)}
+                    onClick={openBulkCsvModal}
                   >
                     <Upload size={15} /> Bulk Import (CSV / Excel)
                   </button>
@@ -3106,15 +4907,176 @@ export default function DashboardPage() {
                 </select>
               </div>
 
-              <div className="dash-table-wrap">
+              <div className="dash-table-wrap" style={{ overflow: 'hidden' }}>
+                {effectiveSelectedShIds.length > 0 && (
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '0.6rem 1rem',
+                    background: 'rgba(194, 65, 12, 0.06)',
+                    borderBottom: '1px solid var(--border-color)',
+                    fontSize: '0.82rem',
+                    flexWrap: 'wrap',
+                    gap: '0.5rem'
+                  }}>
+                    <span>
+                      <strong>{effectiveSelectedShIds.length}</strong> stakeholder{effectiveSelectedShIds.length === 1 ? '' : 's'} selected
+                      {filteredStakeholders.length < stakeholders.length && (
+                        <span style={{ color: 'var(--text-muted)', marginLeft: '0.35rem' }}>
+                          (filtered view: {filteredStakeholders.length} of {stakeholders.length})
+                        </span>
+                      )}
+                    </span>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                      {(() => {
+                        const selectedNotRegIds = effectiveSelectedShIds.filter(id => {
+                          const rec = stakeholders.find(st => st.id === id);
+                          return rec && rec.status === 'not_registered';
+                        });
+                        if (selectedNotRegIds.length === 0) return null;
+                        return (
+                          <button
+                            type="button"
+                            className="dash-btn-primary dash-btn-sm"
+                            disabled={sendingBulkInvites}
+                            onClick={handleBulkSendStakeholderInvites}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                          >
+                            <Send size={12} />
+                            {sendingBulkInvites ? 'Sending Invites...' : `Send Invite (${selectedNotRegIds.length})`}
+                          </button>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        className="dash-btn-secondary dash-btn-sm"
+                        style={{
+                          color: '#ef4444',
+                          borderColor: 'rgba(239, 68, 68, 0.45)',
+                          background: 'rgba(239, 68, 68, 0.06)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.35rem',
+                        }}
+                        onClick={() =>
+                          setBulkDeleteConfirm({
+                            entity: 'stakeholders',
+                            mode: 'selected',
+                            count: effectiveSelectedShIds.length,
+                          })
+                        }
+                      >
+                        <Trash2 size={12} /> Delete Selected ({effectiveSelectedShIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedShIds([])}
+                        style={{ background: 'none', border: 'none', color: 'var(--brand-accent)', fontWeight: 600, cursor: 'pointer', fontSize: '0.8rem' }}
+                      >
+                        Clear selection
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div
+                  className={`dash-table-scroll${
+                    filteredStakeholders.length > DIRECTORY_SCROLL_ROW_THRESHOLD ? ' dash-table-scroll--active' : ''
+                  }`}
+                >
                 <table className="dash-table">
                   <thead>
                     <tr>
+                      <th style={{ width: '40px', textAlign: 'center' }}>
+                        {(() => {
+                          const visibleIds = filteredStakeholders.map(s => s.id);
+                          const allSelected = visibleIds.length > 0 && visibleIds.every(id => effectiveSelectedShIds.includes(id));
+                          const someSelected = visibleIds.some(id => effectiveSelectedShIds.includes(id));
+                          return (
+                            <input
+                              type="checkbox"
+                              disabled={visibleIds.length === 0}
+                              checked={allSelected}
+                              ref={el => {
+                                if (el) el.indeterminate = someSelected && !allSelected;
+                              }}
+                              onChange={toggleSelectAllFilteredStakeholders}
+                              title={`Select all ${visibleIds.length} filtered stakeholder(s)`}
+                              style={{ width: '16px', height: '16px', accentColor: 'var(--brand-accent)', cursor: 'pointer' }}
+                            />
+                          );
+                        })()}
+                      </th>
                       <th>Stakeholder Name &amp; ID</th>
                       <th>Official &amp; Alternate Email</th>
                       <th>Department</th>
                       <th>Designation</th>
                       <th>Category</th>
+                      <th className="bulk-delivery-th">
+                        <div className="bulk-delivery-header">
+                          <div className="bulk-delivery-title-row">
+                            <span>Email Delivery</span>
+                            {filteredStakeholders.length > 0 && (
+                              <span
+                                className={`bulk-delivery-scope-badge ${
+                                  allStakeholderDeliveryState === 'BOTH'
+                                    ? 'is-both'
+                                    : allStakeholderDeliveryState === 'POTENTMAIL'
+                                      ? 'is-potent'
+                                      : 'is-mixed'
+                                }`}
+                              >
+                                {bulkUpdatingDelivery
+                                  ? 'Updating…'
+                                  : allStakeholderDeliveryState === 'BOTH'
+                                    ? 'All: Both'
+                                    : allStakeholderDeliveryState === 'POTENTMAIL'
+                                      ? 'All: Potent'
+                                      : filteredStakeholders.length < stakeholders.length
+                                        ? `Set ${filteredStakeholders.length}`
+                                        : 'Set All'}
+                              </span>
+                            )}
+                          </div>
+                          {filteredStakeholders.length > 0 && (
+                            <div
+                              className="bulk-delivery-switch"
+                              role="group"
+                              aria-label="One-click bulk email delivery mode"
+                              title={
+                                filteredStakeholders.length < stakeholders.length
+                                  ? `One-click set email delivery for all ${filteredStakeholders.length} filtered stakeholder(s)`
+                                  : `One-click set email delivery for all ${stakeholders.length} stakeholder(s)`
+                              }
+                            >
+                              <button
+                                type="button"
+                                disabled={bulkUpdatingDelivery || allStakeholderDeliveryState === 'POTENTMAIL'}
+                                className={`bulk-delivery-btn bulk-delivery-btn--potent ${
+                                  allStakeholderDeliveryState === 'POTENTMAIL' ? 'is-active' : ''
+                                }`}
+                                onClick={() => handleBulkStakeholderDeliveryMode('POTENTMAIL')}
+                                title="Set all visible stakeholders to PotentMail only"
+                              >
+                                <Mail size={11} strokeWidth={2.3} />
+                                <span>PotentMail</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={bulkUpdatingDelivery || allStakeholderDeliveryState === 'BOTH'}
+                                className={`bulk-delivery-btn bulk-delivery-btn--both ${
+                                  allStakeholderDeliveryState === 'BOTH' ? 'is-active' : ''
+                                }`}
+                                onClick={() => handleBulkStakeholderDeliveryMode('BOTH')}
+                                title="Set all visible stakeholders to Both (PotentMail + Real Email)"
+                              >
+                                <Send size={10.5} strokeWidth={2.3} />
+                                <span>Both</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </th>
                       <th>Status</th>
                       <th style={{ textAlign: 'right' }}>Actions</th>
                     </tr>
@@ -3122,22 +5084,32 @@ export default function DashboardPage() {
                   <tbody>
                     {loadingMembers ? (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
+                        <td colSpan={9} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
                           Loading Stakeholder Directory...
                         </td>
                       </tr>
                     ) : filteredStakeholders.length === 0 ? (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
+                        <td colSpan={9} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-muted)' }}>
                           No stakeholder records match your search or filter criteria.
                         </td>
                       </tr>
                     ) : (
-                      filteredStakeholders.map(s => (
-                        <tr key={s.id}>
+                      filteredStakeholders.map(s => {
+                        const isChecked = effectiveSelectedShIds.includes(s.id);
+                        return (
+                        <tr key={s.id} style={isChecked ? { background: 'rgba(194, 65, 12, 0.05)' } : undefined}>
+                          <td style={{ textAlign: 'center' }}>
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleSelectStakeholder(s.id)}
+                              style={{ width: '16px', height: '16px', accentColor: 'var(--brand-accent)', cursor: 'pointer' }}
+                            />
+                          </td>
                           <td>
                             <div style={{ fontWeight: '700' }}>
-                              {s.first_name} {s.last_name}
+                              {[s.first_name, s.last_name && s.last_name !== '-' ? s.last_name : ''].filter(Boolean).join(' ')}
                             </div>
                             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                               {s.employee_id ? `ID: ${s.employee_id}` : ''}
@@ -3159,26 +5131,57 @@ export default function DashboardPage() {
                             <span className="category-badge">{s.category || 'Employee'}</span>
                           </td>
                           <td>
-                            <span
-                              className={`status-pill ${
-                                s.status === 'active'
-                                  ? 'status-pill--active'
-                                  : s.status === 'not_registered'
-                                  ? 'status-pill--not_registered'
-                                  : 'status-pill--inactive'
-                              }`}
-                            >
-                              {s.status === 'not_registered' ? 'Not Registered' : s.status}
-                            </span>
-                            {s.hasParticipated ? (
-                              <div style={{ fontSize: '0.72rem', color: 'var(--brand-accent)', marginTop: '0.25rem', fontWeight: 600 }} title="Stakeholder has consultation participation records">
-                                {s.campaign_count || 1} consultation(s)
-                              </div>
-                            ) : (
-                              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                                0 consultations
-                              </div>
-                            )}
+                            <DeliveryModeToggle
+                              value={s.email_delivery_mode || 'POTENTMAIL'}
+                              disabled={updatingDeliveryId === s.id}
+                              onChange={nextMode => handleToggleStakeholderDeliveryMode(s, nextMode)}
+                            />
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '0.22rem' }}>
+                              <span
+                                className={`status-pill ${
+                                  s.status === 'active'
+                                    ? 'status-pill--active'
+                                    : s.status === 'not_registered'
+                                    ? 'status-pill--not_registered'
+                                    : 'status-pill--inactive'
+                                }`}
+                              >
+                                {s.status === 'not_registered' ? 'Not Registered' : s.status}
+                              </span>
+                              {s.status === 'not_registered' && s.invite_sent_at && (
+                                <span
+                                  title={s.invite_real_email_error || undefined}
+                                  style={{ fontSize: '0.68rem', color: 'var(--text-muted)', lineHeight: 1.25 }}
+                                >
+                                  PM: {s.invite_potentmail_status === 'SENT' ? 'Sent' : 'Failed'}
+                                  {String(s.email_delivery_mode || '').toUpperCase() === 'BOTH' && (
+                                    <span
+                                      style={{
+                                        marginLeft: '0.35rem',
+                                        color:
+                                          s.invite_real_email_status === 'SENT'
+                                            ? '#15803d'
+                                            : s.invite_real_email_status === 'FAILED'
+                                              ? '#dc2626'
+                                              : '#b45309',
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      &bull; Real:{' '}
+                                      {s.invite_real_email_status === 'SENT'
+                                        ? 'Sent'
+                                        : s.invite_real_email_status === 'FAILED'
+                                          ? 'Failed'
+                                          : s.invite_real_email_status === 'NOT_CONFIGURED'
+                                            ? 'Not Configured'
+                                            : 'Pending'}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td style={{ textAlign: 'right' }}>
                             <div style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center', justifyContent: 'flex-end' }}>
@@ -3214,28 +5217,33 @@ export default function DashboardPage() {
                               ) : (
                                 <button
                                   type="button"
-                                  className="dash-btn-secondary dash-btn-sm"
-                                  disabled
-                                  style={{
-                                    opacity: 0.45,
-                                    cursor: 'not-allowed',
-                                    color: 'var(--text-muted)',
-                                  }}
-                                  title="Disabled: Stakeholder must verify enrollment by clicking the link in their email and typing the organisation code."
+                                  className="dash-btn-primary dash-btn-sm"
+                                  disabled={sendingInviteId === s.id}
+                                  onClick={() => handleSendStakeholderInvite(s)}
+                                  title={
+                                    String(s.email_delivery_mode || 'POTENTMAIL').toUpperCase() === 'BOTH'
+                                      ? 'Send verification invite via PotentMail and real email'
+                                      : 'Send verification invite via PotentMail'
+                                  }
                                 >
-                                  <Power size={13} /> Activate
+                                  <Send size={12} /> {sendingInviteId === s.id ? 'Sending...' : 'Send Invite'}
                                 </button>
                               )}
 
-                              {(s.status === 'not_registered' || !s.hasParticipated) ? (
+                              {(s.status === 'not_registered' || s.status === 'inactive') ? (
                                 <button
                                   type="button"
                                   className="dash-btn-secondary dash-btn-sm"
                                   style={{ color: '#ef4444' }}
+                                  disabled={deletingShId === s.id}
                                   onClick={() => handleDeleteStakeholder(s)}
-                                  title="Delete stakeholder from directory (permanently removes unparticipated record)"
+                                  title={
+                                    s.status === 'not_registered'
+                                      ? 'Delete unregistered stakeholder permanently from directory'
+                                      : 'Delete stakeholder from directory (preserves consultation participation & feedback history)'
+                                  }
                                 >
-                                  <Trash2 size={13} /> Delete
+                                  <Trash2 size={13} /> {deletingShId === s.id ? 'Deleting...' : 'Delete'}
                                 </button>
                               ) : (
                                 <button
@@ -3248,7 +5256,7 @@ export default function DashboardPage() {
                                     color: 'var(--text-muted)',
                                     borderColor: 'var(--border-color)',
                                   }}
-                                  title="Cannot delete: Stakeholder has participated in consultations. Deactivate instead to preserve governance audit trail."
+                                  title="Deactivate stakeholder first to permanently delete from the directory (consultation records will be preserved)."
                                 >
                                   <Trash2 size={13} /> Delete
                                 </button>
@@ -3256,10 +5264,12 @@ export default function DashboardPage() {
                             </div>
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
+                </div>
               </div>
             </div>
           )}
@@ -3272,16 +5282,22 @@ export default function DashboardPage() {
               <div className="dash-action-bar">
                 <div>
                   <h2 className="dash-title">
-                    {portalMode === 'ADMIN' ? 'All Organisation Campaigns' : 'My Consultation Campaigns'}
+                    {portalMode === 'ADMIN'
+                      ? 'All Organisation Campaigns'
+                      : campaignScopeFilter === 'MINE'
+                        ? 'My Consultation Campaigns'
+                        : campaignScopeFilter === 'OTHERS'
+                          ? "Other Managers' Campaigns"
+                          : 'All Organisation Campaigns'}
                   </h2>
                   <p className="dash-subtitle">
                     {portalMode === 'ADMIN'
-                      ? 'Inspect consultation campaigns across all departments, monitor participation, and audit deleted campaign records.'
+                      ? 'Inspect consultation campaigns across all departments, reassign ownership when managers are absent, and audit deleted records.'
                       : 'Manage consultation timelines, review stakeholder invitation statuses, and inspect anonymised feedback.'}
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', gap: '0.65rem' }}>
+                <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
                   {filterByManagerId && (
                     <button
                       type="button"
@@ -3306,7 +5322,32 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              {localDraftInfo && portalMode === 'MANAGER' && (
+              {portalMode === 'MANAGER' && hasPeerManagers && campaignSubTab === 'active' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-muted)', marginRight: '0.25rem' }}>
+                    Visibility:
+                  </span>
+                  {[
+                    { id: 'MINE', label: `My Campaigns (${campaigns.filter(c => c.created_by === user?.id).length})` },
+                    { id: 'OTHERS', label: `Other Managers (${campaigns.filter(c => c.created_by !== user?.id).length})` },
+                    { id: 'ALL', label: `All Organisation (${campaigns.length})` },
+                  ].map(tab => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      className={`dash-btn-sm ${campaignScopeFilter === tab.id ? 'dash-btn-primary' : 'dash-btn-secondary'}`}
+                      onClick={() => {
+                        setCampaignScopeFilter(tab.id);
+                        setFilterByManagerId(null);
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {localDraftInfo && portalMode === 'MANAGER' && campaignScopeFilter !== 'OTHERS' && (
                 <div
                   style={{
                     background: 'linear-gradient(135deg, rgba(194, 65, 12, 0.08) 0%, rgba(35, 39, 42, 0.04) 100%)',
@@ -3352,7 +5393,16 @@ export default function DashboardPage() {
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="dash-btn-secondary dash-btn-sm"
+                      disabled={savingCampaign}
+                      onClick={handleCommitLocalDraftToDb}
+                      title="Save this local draft into your Consultations & Drafts table"
+                    >
+                      <CheckCircle2 size={13} /> Save to Drafts
+                    </button>
                     <button
                       type="button"
                       className="dash-btn-secondary dash-btn-sm"
@@ -3387,7 +5437,14 @@ export default function DashboardPage() {
                   className={`dash-subtab-btn ${campaignSubTab === 'active' ? 'active' : ''}`}
                   onClick={() => setCampaignSubTab('active')}
                 >
-                  <FolderKanban size={15} /> Consultations &amp; Drafts ({campaigns.length})
+                  <FolderKanban size={15} /> Consultations &amp; Drafts ({
+                    (portalMode === 'MANAGER' && campaignScopeFilter === 'MINE'
+                      ? campaigns.filter(c => c.created_by === user?.id).length
+                      : portalMode === 'MANAGER' && campaignScopeFilter === 'OTHERS'
+                        ? campaigns.filter(c => c.created_by !== user?.id).length
+                        : campaigns.length) +
+                    (localDraftInfo && portalMode === 'MANAGER' && campaignScopeFilter !== 'OTHERS' ? 1 : 0)
+                  })
                 </button>
                 <button
                   type="button"
@@ -3423,6 +5480,24 @@ export default function DashboardPage() {
                     <option value="OPEN">Open / Active</option>
                     <option value="CLOSED">Closed / Completed</option>
                   </select>
+
+                  {showCampaignManagerCol && activeOrgManagers.length > 0 && (
+                    <select
+                      className="dash-filter-select"
+                      value={filterByManagerId || ''}
+                      onChange={e => setFilterByManagerId(e.target.value ? parseInt(e.target.value, 10) : null)}
+                      title="Filter by Campaign Manager"
+                    >
+                      <option value="">All Managers</option>
+                      {activeOrgManagers
+                        .filter(m => portalMode === 'ADMIN' || campaignScopeFilter !== 'OTHERS' || m.id !== user?.id)
+                        .map(m => (
+                          <option key={m.id} value={m.id}>
+                            {m.full_name}
+                          </option>
+                        ))}
+                    </select>
+                  )}
 
                   <div
                     style={{
@@ -3493,7 +5568,7 @@ export default function DashboardPage() {
                 <div style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
                   Loading consultation campaigns...
                 </div>
-              ) : displayedCampaigns.length === 0 ? (
+              ) : displayedCampaigns.length === 0 && !(localDraftInfo && portalMode === 'MANAGER' && campaignSubTab === 'active' && campaignScopeFilter !== 'OTHERS' && (campaignStatusFilter === 'ALL' || campaignStatusFilter === 'DRAFT') && (!campaignSearch.trim() || localDraftInfo.title.toLowerCase().includes(campaignSearch.toLowerCase().trim()))) ? (
                 <div className="dash-panel" style={{ textAlign: 'center', padding: '3.5rem 1.5rem' }}>
                   <FileText size={38} style={{ opacity: 0.35, margin: '0 auto 0.75rem' }} />
                   <h3 style={{ marginBottom: '0.35rem' }}>
@@ -3564,13 +5639,11 @@ export default function DashboardPage() {
                                     borderColor: 'rgba(194, 65, 12, 0.35)',
                                     fontWeight: 600,
                                   }}
-                                  onClick={() => {
-                                    setRevertingCampaign(dc);
-                                    setShowRevertModal(true);
-                                  }}
+                                  disabled={revertingCampaignId === dc.id}
+                                  onClick={() => handleRequestRevertToDraft(dc)}
                                   title="Administrator Privilege: Revert deleted campaign back to Draft"
                                 >
-                                  <RotateCcw size={13} /> Revert to Draft
+                                  <RotateCcw size={13} /> {revertingCampaignId === dc.id ? 'Reverting...' : 'Revert to Draft'}
                                 </button>
                                 <button
                                   type="button"
@@ -3606,7 +5679,7 @@ export default function DashboardPage() {
                     <thead>
                       <tr>
                         <th>Campaign Title &amp; Code</th>
-                        <th>Campaign Manager</th>
+                        {showCampaignManagerCol && <th>Campaign Manager</th>}
                         <th>Status</th>
                         <th>Assigned Stakeholders</th>
                         {portalMode === 'MANAGER' && <th>Feedback</th>}
@@ -3615,11 +5688,79 @@ export default function DashboardPage() {
                       </tr>
                     </thead>
                     <tbody>
+                      {localDraftInfo && portalMode === 'MANAGER' && campaignScopeFilter !== 'OTHERS' && (campaignStatusFilter === 'ALL' || campaignStatusFilter === 'DRAFT') && (!campaignSearch.trim() || localDraftInfo.title.toLowerCase().includes(campaignSearch.toLowerCase().trim())) && (
+                        <tr style={{ background: 'rgba(194, 65, 12, 0.04)' }}>
+                          <td>
+                            <div style={{ fontWeight: '700', fontSize: '0.92rem' }}>{localDraftInfo.title}</div>
+                            <div style={{ fontSize: '0.74rem', color: 'var(--brand-accent)', marginTop: '0.15rem', fontWeight: 600 }}>
+                              Local Auto-Save ({localDraftInfo.questionCount} question{localDraftInfo.questionCount === 1 ? '' : 's'})
+                            </div>
+                          </td>
+                          {showCampaignManagerCol && (
+                            <td>
+                              <div style={{ fontWeight: '600' }}>
+                                {user?.firstName} {user?.lastName}
+                              </div>
+                            </td>
+                          )}
+                          <td>
+                            <span className="status-pill status-pill--draft">DRAFT</span>
+                          </td>
+                          <td>
+                            <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                              {localDraftInfo.stakeholderCount} Selected
+                            </span>
+                          </td>
+                          {portalMode === 'MANAGER' && (
+                            <td style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Not launched</td>
+                          )}
+                          <td style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                            <div>Saved locally: {localDraftInfo.savedAt}</div>
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <div style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                className="dash-btn-secondary dash-btn-sm"
+                                disabled={savingCampaign}
+                                onClick={handleCommitLocalDraftToDb}
+                                title="Save draft to database"
+                              >
+                                <CheckCircle2 size={13} /> Save Draft
+                              </button>
+                              <button
+                                type="button"
+                                className="dash-btn-primary dash-btn-sm"
+                                onClick={() => {
+                                  setEditingCampaign(null);
+                                  setActiveView('create_campaign');
+                                }}
+                                title="Resume editing draft"
+                              >
+                                <Edit3 size={13} /> Resume
+                              </button>
+                              <button
+                                type="button"
+                                className="dash-btn-secondary dash-btn-sm"
+                                style={{ color: '#ef4444' }}
+                                onClick={() => {
+                                  try {
+                                    localStorage.removeItem('potentpolicy_wizard_draft_new');
+                                  } catch {}
+                                  setLocalDraftInfo(null);
+                                  showToast('In-progress draft discarded.');
+                                }}
+                                title="Discard local draft"
+                              >
+                                <Trash2 size={13} /> Discard
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
                       {displayedCampaigns.map(c => {
                         const isOwner = c.created_by === user?.id;
-                        const hasResponses = Number(c.response_count) > 0;
-                        const isClosed = c.status === 'CLOSED';
-                        const managerCannotDelete = !isAdmin && (hasResponses || isClosed);
+                        const canEditCampaign = isAdmin || isOwner || Boolean(c.can_edit);
 
                         return (
                           <tr key={c.id}>
@@ -3627,24 +5768,88 @@ export default function DashboardPage() {
                               <div style={{ fontWeight: '700', fontSize: '0.92rem' }}>{c.title}</div>
                               <div
                                 style={{
-                                  fontFamily: 'monospace',
-                                  fontSize: '0.76rem',
-                                  color: 'var(--brand-accent)',
-                                  marginTop: '0.15rem',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  flexWrap: 'wrap',
+                                  gap: '0.4rem',
+                                  marginTop: '0.18rem',
                                 }}
                               >
-                                Code: {c.campaign_code}
+                                <span
+                                  style={{
+                                    fontFamily: 'monospace',
+                                    fontSize: '0.76rem',
+                                    color: 'var(--brand-accent)',
+                                  }}
+                                >
+                                  Code: {c.campaign_code}
+                                </span>
+                                {isManager && !isOwner && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      padding: '0.1rem 0.45rem',
+                                      borderRadius: '999px',
+                                      fontWeight: 600,
+                                      background: c.can_edit ? 'rgba(16, 185, 129, 0.12)' : 'var(--bg-secondary)',
+                                      color: c.can_edit ? '#10b981' : 'var(--text-muted)',
+                                      border: c.can_edit ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid var(--border-color)',
+                                    }}
+                                    title={c.can_edit ? 'Administrator granted you edit access for this peer campaign' : 'Peer consultation — read-only unless Administrator grants edit permission'}
+                                  >
+                                    {c.can_edit ? 'Edit Access Granted' : 'Read-Only'}
+                                  </span>
+                                )}
+                                {isAdmin && Array.isArray(c.allowed_editors) && c.allowed_editors.length > 0 && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      padding: '0.1rem 0.45rem',
+                                      borderRadius: '999px',
+                                      fontWeight: 600,
+                                      background: 'rgba(99, 102, 241, 0.1)',
+                                      color: '#6366f1',
+                                      border: '1px solid rgba(99, 102, 241, 0.25)',
+                                    }}
+                                  >
+                                    +{c.allowed_editors.length} Peer Editor{c.allowed_editors.length > 1 ? 's' : ''}
+                                  </span>
+                                )}
                               </div>
                             </td>
+                            {showCampaignManagerCol && (
+                              <td>
+                                <div style={{ fontWeight: '600' }}>
+                                  {c.creator_first_name} {c.creator_last_name}
+                                </div>
+                              </td>
+                            )}
                             <td>
-                              <div style={{ fontWeight: '600' }}>
-                                {c.creator_first_name} {c.creator_last_name}
+                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '0.25rem' }}>
+                                <span className={`status-pill status-pill--${c.status.toLowerCase()}`}>
+                                  {c.status}
+                                </span>
+                                {c.status === 'DRAFT' && c.scheduled_launch && (
+                                  <span
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '0.25rem',
+                                      fontSize: '0.67rem',
+                                      fontWeight: 600,
+                                      padding: '0.08rem 0.42rem',
+                                      borderRadius: '999px',
+                                      background: 'rgba(14, 165, 233, 0.12)',
+                                      color: '#0369a1',
+                                      border: '1px solid rgba(14, 165, 233, 0.25)',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                    title="Scheduled launch: activates and dispatches invites automatically at start time"
+                                  >
+                                    <Clock size={10} /> Scheduled
+                                  </span>
+                                )}
                               </div>
-                            </td>
-                            <td>
-                              <span className={`status-pill status-pill--${c.status.toLowerCase()}`}>
-                                {c.status}
-                              </span>
                             </td>
                             <td>
                               <button
@@ -3672,126 +5877,222 @@ export default function DashboardPage() {
                               </td>
                             )}
                             <td style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                              {portalMode === 'ADMIN' ? (
-                                <>
-                                  <div>Opened: {new Date(c.opening_date).toLocaleDateString()}</div>
-                                  {c.status === 'CLOSED' && (
-                                    <div>Closed: {new Date(c.closing_date).toLocaleDateString()}</div>
-                                  )}
-                                </>
-                              ) : (
-                                <>
-                                  <div>Opens: {new Date(c.opening_date).toLocaleDateString()}</div>
-                                  <div>Closes: {new Date(c.closing_date).toLocaleDateString()}</div>
-                                </>
-                              )}
+                              {(() => {
+                                const renderWindowRow = (label, dt) => (
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', whiteSpace: 'nowrap' }}>
+                                    <span style={{ fontSize: '0.68rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.03em', color: 'var(--text-muted)', minWidth: '46px' }}>
+                                      {label}
+                                    </span>
+                                    {dt ? (
+                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                                        <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                          {formatIstDateDisplay(dt)}
+                                        </span>
+                                        <span
+                                          style={{
+                                            fontSize: '0.7rem',
+                                            color: 'var(--text-muted)',
+                                            background: 'var(--bg-secondary)',
+                                            border: '1px solid var(--border-color)',
+                                            borderRadius: '4px',
+                                            padding: '0.05rem 0.35rem',
+                                          }}
+                                        >
+                                          {formatIstTimeDisplay(dt)}
+                                        </span>
+                                      </span>
+                                    ) : (
+                                      <span style={{ color: 'var(--text-muted)', fontStyle: 'italic' }}>Not set</span>
+                                    )}
+                                  </div>
+                                );
+
+                                const openLabel = c.status === 'DRAFT' ? 'Opens' : 'Opened';
+                                const closeLabel = c.status === 'CLOSED' ? 'Closed' : 'Closes';
+
+                                return (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.32rem' }}>
+                                    {renderWindowRow(openLabel, c.opening_date)}
+                                    {renderWindowRow(closeLabel, c.closing_date)}
+                                  </div>
+                                );
+                              })()}
                             </td>
-                            <td style={{ textAlign: 'right' }}>
-                              <div style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}>
-                                {isManager && isOwner && c.status === 'DRAFT' && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="dash-btn-secondary dash-btn-sm"
-                                      onClick={() => openParticipantsPicker(c)}
-                                      title="Select Stakeholders from Directory"
-                                    >
-                                      Assign Cohort
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="dash-btn-secondary dash-btn-sm"
-                                      onClick={() => openEditCampaign(c)}
-                                      title="Edit Draft"
-                                    >
-                                      <Edit3 size={13} /> Edit
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="dash-btn-primary dash-btn-sm"
-                                      onClick={() => handleOpenCampaign(c.id)}
-                                      title="Launch campaign and dispatch stakeholder invites"
-                                    >
-                                      <Send size={12} /> Launch
-                                    </button>
-                                  </>
-                                )}
-
-                                {isManager && isOwner && c.status === 'OPEN' && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="dash-btn-secondary dash-btn-sm"
-                                      onClick={() => handleResendInvitations(c.id)}
-                                      title="Resend invitation emails with participation links to assigned stakeholders"
-                                    >
-                                      <Send size={12} /> Resend Invites
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="dash-btn-secondary dash-btn-sm"
-                                      onClick={() => openEditCampaign(c)}
-                                    >
-                                      Extend Date
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="dash-btn-primary dash-btn-sm"
-                                      onClick={() => handleCloseCampaign(c.id)}
-                                    >
-                                      Complete
-                                    </button>
-                                  </>
-                                )}
-
-                                {c.status === 'CLOSED' && (isAdmin || (isManager && isOwner)) && (
+                            <td style={{ textAlign: 'right', verticalAlign: 'middle' }} className="campaign-actions-cell">
+                              {(() => {
+                                const deleteBtn = (isAdmin || (isManager && canEditCampaign)) ? (
                                   <button
                                     type="button"
-                                    className="dash-btn-primary dash-btn-sm"
-                                    onClick={() => {
-                                      setRevertingCampaign(c);
-                                      setShowRevertModal(true);
-                                    }}
-                                    title="Restart completed consultation by reverting to Draft"
-                                    style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
-                                  >
-                                    <RotateCcw size={13} /> Restart / Revert
-                                  </button>
-                                )}
-
-                                {isManager && Number(c.response_count) > 0 && (
-                                  <button
-                                    type="button"
-                                    className="dash-btn-secondary dash-btn-sm"
-                                    onClick={() => openResponsesView(c.id)}
-                                    title="View submitted stakeholder feedback responses & sentiment analysis"
-                                    style={{ color: 'var(--brand-accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
-                                  >
-                                    <Eye size={13} /> Responses ({c.response_count})
-                                  </button>
-                                )}
-
-                                {(isAdmin || (isManager && isOwner)) && (
-                                  <button
-                                    type="button"
-                                    className="dash-btn-secondary dash-btn-sm"
-                                    disabled={managerCannotDelete}
+                                    className="dash-btn-secondary dash-btn-sm campaign-action-icon-btn"
                                     onClick={() => openDeleteCampaignModal(c)}
                                     title={
-                                      managerCannotDelete
-                                        ? 'Requires Administrator approval to delete campaigns with responses'
-                                        : 'Delete Campaign'
+                                      c.status === 'DRAFT'
+                                        ? 'Permanently delete draft campaign'
+                                        : !isAdmin && c.status === 'OPEN'
+                                          ? 'Request Administrator via email to delete this active campaign'
+                                          : !isAdmin && c.status === 'CLOSED'
+                                            ? 'Request Administrator via email to delete this completed campaign'
+                                            : 'Delete Campaign'
                                     }
                                     style={{
-                                      color: managerCannotDelete
-                                        ? 'var(--text-muted)'
-                                        : 'var(--sentiment-negative)',
+                                      color: 'var(--sentiment-negative)',
                                     }}
                                   >
                                     <Trash2 size={13} />
                                   </button>
-                                )}
-                              </div>
+                                ) : null;
+
+                                const manageAccessBtn = isAdmin && activeOrgManagers.length > 1 ? (
+                                  <button
+                                    type="button"
+                                    className="dash-btn-secondary dash-btn-sm"
+                                    onClick={() => openPermModal(c)}
+                                    title="Manage campaign ownership and peer Campaign Manager edit access"
+                                  >
+                                    <ShieldCheck size={13} /> Manage Access
+                                  </button>
+                                ) : null;
+
+                                const analysisBtn = isManager && c.status === 'CLOSED' ? (
+                                  <button
+                                    type="button"
+                                    className="dash-btn-secondary dash-btn-sm"
+                                    onClick={() => handleOpenGetAnalysis(c.id)}
+                                    title="Run NLP analysis and view consultation insights"
+                                  >
+                                    <BarChart3 size={13} /> Get Analysis
+                                  </button>
+                                ) : null;
+
+                                if (c.status === 'DRAFT') {
+                                  const openMs = parseIstToMs(c.opening_date, false);
+                                  const closeMs = parseIstToMs(c.closing_date, true);
+                                  const openDateStr = formatIstDatePart(c.opening_date);
+                                  const todayIstStr = getTodayIstDateStr();
+                                  const floorMs = getIstMinuteFloorMs();
+                                  const hasValidQuestions = c.has_valid_questions !== undefined
+                                    ? Boolean(c.has_valid_questions)
+                                    : Number(c.question_count || 0) > 0;
+                                  const effectiveParticipantCount = Number(c.active_participant_count ?? c.participant_count ?? 0);
+                                  const isLaunchReady = Boolean(
+                                    c.title && c.title.trim() &&
+                                    c.description && c.description.trim() &&
+                                    !Number.isNaN(openMs) && !Number.isNaN(closeMs) &&
+                                    openDateStr >= todayIstStr &&
+                                    closeMs > floorMs && closeMs > openMs &&
+                                    effectiveParticipantCount > 0 &&
+                                    Number(c.question_count || 0) > 0 &&
+                                    hasValidQuestions
+                                  );
+                                  return (
+                                    <div className="campaign-actions-row">
+                                      {isManager && canEditCampaign && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            className="dash-btn-secondary dash-btn-sm"
+                                            onClick={() => openEditCampaign(c)}
+                                            title="Edit Draft"
+                                          >
+                                            <Edit3 size={13} /> Edit
+                                          </button>
+                                          {c.scheduled_launch ? (
+                                            <span
+                                              className="dash-btn-secondary dash-btn-sm"
+                                              style={{
+                                                cursor: 'default',
+                                                color: '#0369a1',
+                                                borderColor: 'rgba(14, 165, 233, 0.35)',
+                                                background: 'rgba(14, 165, 233, 0.08)',
+                                              }}
+                                              title="Scheduled to activate automatically at opening date & time"
+                                            >
+                                              <Clock size={12} /> Scheduled
+                                            </span>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              className="dash-btn-primary dash-btn-sm"
+                                              disabled={!isLaunchReady}
+                                              onClick={() => handleOpenCampaign(c.id)}
+                                              title={
+                                                isLaunchReady
+                                                  ? 'Launch campaign and dispatch stakeholder invites'
+                                                  : 'Fill all mandatory consultation details (title, description, schedule dates, questions, and stakeholders) and save draft before launching'
+                                              }
+                                            >
+                                              <Send size={12} /> Launch
+                                            </button>
+                                          )}
+                                        </>
+                                      )}
+                                      {manageAccessBtn}
+                                      {deleteBtn}
+                                      {!isAdmin && isManager && !canEditCampaign && (
+                                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Read-Only</span>
+                                      )}
+                                    </div>
+                                  );
+                                }
+
+                                if (c.status === 'CLOSED') {
+                                  return (
+                                    <div className="campaign-actions-row">
+                                      {analysisBtn}
+                                      {manageAccessBtn}
+                                      {(isAdmin || (isManager && canEditCampaign)) && (
+                                        <button
+                                          type="button"
+                                          className="dash-btn-primary dash-btn-sm"
+                                          disabled={revertingCampaignId === c.id}
+                                          onClick={() => handleRequestRevertToDraft(c)}
+                                          title="Restart completed consultation by reverting to Draft"
+                                        >
+                                          <RotateCcw size={13} /> {revertingCampaignId === c.id ? 'Reverting...' : 'Restart / Revert'}
+                                        </button>
+                                      )}
+                                      {deleteBtn}
+                                    </div>
+                                  );
+                                }
+
+                                // OPEN status
+                                return (
+                                  <div className="campaign-actions-row">
+                                    {isManager && canEditCampaign && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="dash-btn-secondary dash-btn-sm"
+                                          onClick={() => handleResendInvitations(c.id)}
+                                          title="Resend invitation emails with participation links to assigned stakeholders"
+                                        >
+                                          <Send size={12} /> Resend Invites
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="dash-btn-secondary dash-btn-sm"
+                                          onClick={() => openEditCampaign(c)}
+                                        >
+                                          Extend Date
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="dash-btn-primary dash-btn-sm"
+                                          onClick={() => handleCloseCampaign(c.id)}
+                                        >
+                                          Complete
+                                        </button>
+                                      </>
+                                    )}
+                                    {manageAccessBtn}
+                                    {deleteBtn}
+                                    {!isAdmin && isManager && !canEditCampaign && (
+                                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Read-Only</span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </td>
                           </tr>
                         );
@@ -3817,9 +6118,13 @@ export default function DashboardPage() {
                 onCancel={() => {
                   setEditingCampaign(null);
                   setActiveView(portalMode === 'ADMIN' ? 'all_campaigns' : 'my_campaigns');
+                  checkLocalDraft();
                 }}
                 saving={savingCampaign}
                 orgName={user?.orgName || 'PotentPolicy Institute'}
+                orgId={user?.organisationId || null}
+                userId={user?.id || null}
+                wizardApiRef={wizardApiRef}
               />
             </div>
           )}
@@ -3856,7 +6161,13 @@ export default function DashboardPage() {
                       <button
                         type="button"
                         className="dash-btn-secondary dash-btn-sm"
-                        onClick={() => setIsEditingOrg(true)}
+                        onClick={() => {
+                          if (orgProfile) {
+                            setOrgForm(buildOrgFormFromProfile(orgProfile));
+                          }
+                          isEditingOrgRef.current = true;
+                          setIsEditingOrg(true);
+                        }}
                         style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
                       >
                         <Edit3 size={13} /> Edit Organisation Profile
@@ -4028,27 +6339,51 @@ export default function DashboardPage() {
                           <span className="dash-profile-display-label">Estimated Scale / Employees</span>
                           <span className="dash-profile-display-value">{orgProfile?.employeeCount || '—'}</span>
                         </div>
-                        <div className="dash-profile-display-item">
-                          <span className="dash-profile-display-label">Department Count</span>
-                          <span className="dash-profile-display-value">{orgProfile?.departmentCount || 12} Departments</span>
-                        </div>
-                        <div className="dash-profile-display-item">
-                          <span className="dash-profile-display-label">Governance Structure</span>
-                          <span className="dash-profile-display-value">{orgProfile?.organisationStructure || 'Centralised Governance'}</span>
-                        </div>
-                        <div className="dash-profile-display-item" style={{ gridColumn: '1 / -1' }}>
-                          <span className="dash-profile-display-label">Configured Primary Departments</span>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', marginTop: '0.4rem' }}>
-                            {(orgForm.primaryDepartments && orgForm.primaryDepartments.length > 0
-                              ? orgForm.primaryDepartments
-                              : ['Policy & Strategy', 'Human Resources', 'School of Engineering', 'Finance & Procurement', 'Student Affairs', 'Legal & Compliance']
-                            ).map(dept => (
-                              <span key={dept} className="dash-company-meta-pill" style={{ background: 'var(--bg-secondary)' }}>
-                                {dept}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
+                        {(() => {
+                          const configuredPrimary =
+                            orgProfile?.primaryDepartments && orgProfile.primaryDepartments.length > 0
+                              ? orgProfile.primaryDepartments
+                              : orgForm.primaryDepartments && orgForm.primaryDepartments.length > 0
+                                ? orgForm.primaryDepartments
+                                : [];
+                          const primaryCount =
+                            configuredPrimary.length > 0
+                              ? configuredPrimary.length
+                              : (orgProfile?.primaryDepartmentCount || 0);
+                          const totalDepts = orgProfile?.departmentCount || 12;
+                          return (
+                            <>
+                              <div className="dash-profile-display-item">
+                                <span className="dash-profile-display-label">Department Count</span>
+                                <span className="dash-profile-display-value">
+                                  {totalDepts} Departments
+                                </span>
+                              </div>
+                              <div className="dash-profile-display-item">
+                                <span className="dash-profile-display-label">Governance Structure</span>
+                                <span className="dash-profile-display-value">{orgProfile?.organisationStructure || 'Centralised Governance'}</span>
+                              </div>
+                              <div className="dash-profile-display-item" style={{ gridColumn: '1 / -1' }}>
+                                <span className="dash-profile-display-label">
+                                  Configured Departments ({primaryCount} of {totalDepts})
+                                </span>
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', marginTop: '0.4rem' }}>
+                                  {configuredPrimary.length > 0 ? (
+                                    configuredPrimary.map(dept => (
+                                      <span key={dept} className="dash-company-meta-pill" style={{ background: 'var(--bg-secondary)' }}>
+                                        {dept}
+                                      </span>
+                                    ))
+                                  ) : (
+                                    <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+                                      No departments configured yet.
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
                   ) : (
@@ -4114,7 +6449,7 @@ export default function DashboardPage() {
                       <div>
                         <label className="dash-label">Official Website</label>
                         <input
-                          type="url"
+                          type="text"
                           className="dash-input"
                           placeholder="https://example.org"
                           value={orgForm.website}
@@ -4204,9 +6539,17 @@ export default function DashboardPage() {
                         <label className="dash-label">Postal Code</label>
                         <input
                           type="text"
+                          inputMode="numeric"
+                          maxLength={10}
                           className="dash-input"
+                          placeholder="e.g. 560001"
                           value={orgForm.postalCode}
-                          onChange={e => setOrgForm(p => ({ ...p, postalCode: e.target.value }))}
+                          onChange={e =>
+                            setOrgForm(p => ({
+                              ...p,
+                              postalCode: e.target.value.replace(/\D/g, '').slice(0, 10),
+                            }))
+                          }
                         />
                       </div>
                       <div>
@@ -4240,12 +6583,19 @@ export default function DashboardPage() {
                         />
                       </div>
                       <div>
-                        <label className="dash-label">Official Contact Number</label>
+                        <label className="dash-label">Official Contact Number (10 Digits)</label>
                         <input
                           type="tel"
+                          maxLength={10}
                           className="dash-input"
+                          placeholder="Enter 10-digit phone number"
                           value={orgForm.contactNumber}
-                          onChange={e => setOrgForm(p => ({ ...p, contactNumber: e.target.value }))}
+                          onChange={e =>
+                            setOrgForm(p => ({
+                              ...p,
+                              contactNumber: e.target.value.replace(/\D/g, '').slice(0, 10),
+                            }))
+                          }
                         />
                       </div>
                     </div>
@@ -4313,7 +6663,25 @@ export default function DashboardPage() {
                     </div>
 
                     <div style={{ marginBottom: '1.25rem' }}>
-                      <label className="dash-label">Primary Departments</label>
+                      <label className="dash-label">
+                        Departments{' '}
+                        {(() => {
+                          const selectedCount = orgForm.primaryDepartments.length;
+                          const deptTotal = parseInt(orgForm.departmentCount, 10) || 0;
+                          const exceeds = deptTotal > 0 && selectedCount > deptTotal;
+                          return (
+                            <span
+                              style={{
+                                fontWeight: 600,
+                                fontSize: '0.78rem',
+                                color: exceeds ? '#dc2626' : '#16a34a',
+                              }}
+                            >
+                              ({selectedCount}{deptTotal > 0 ? ` of ${deptTotal} total` : ' configured'})
+                            </span>
+                          );
+                        })()}
+                      </label>
                       <div className="dash-cohort-chips" style={{ marginTop: '0.35rem' }}>
                         {orgForm.primaryDepartments.map(dept => (
                           <span
@@ -4321,31 +6689,43 @@ export default function DashboardPage() {
                             className="dash-cohort-chip"
                             style={{ background: '#23272A', color: '#fff', borderColor: '#23272A' }}
                             onClick={() =>
-                              setOrgForm(p => ({
-                                ...p,
-                                primaryDepartments: p.primaryDepartments.filter(d => d !== dept),
-                              }))
+                              setOrgForm(p => {
+                                const next = p.primaryDepartments.filter(d => d !== dept);
+                                return {
+                                  ...p,
+                                  primaryDepartments: next,
+                                  primaryDepartmentCount: next.length,
+                                };
+                              })
                             }
                           >
                             {dept} <X size={11} />
                           </span>
                         ))}
                       </div>
-                      <div style={{ display: 'flex', gap: '0.5rem', maxWidth: '420px', marginTop: '0.45rem' }}>
+                      <div style={{ display: 'flex', gap: '0.5rem', maxWidth: '460px', marginTop: '0.45rem' }}>
                         <input
                           type="text"
                           className="dash-input"
-                          placeholder="Add a primary department..."
+                          placeholder="Add department(s) (e.g. Supply Chain, Retail Operations)..."
                           value={customOrgDept}
                           onChange={e => setCustomOrgDept(e.target.value)}
                           onKeyDown={e => {
                             if (e.key === 'Enter') {
                               e.preventDefault();
-                              const val = customOrgDept.trim();
-                              if (val && !orgForm.primaryDepartments.includes(val)) {
-                                setOrgForm(p => ({ ...p, primaryDepartments: [...p.primaryDepartments, val] }));
+                              const deptTotal = parseInt(orgForm.departmentCount, 10) || 0;
+                              const res = appendCustomOrgDepartments(customOrgDept, orgForm.primaryDepartments, deptTotal);
+                              if (res.error) {
+                                showToast(res.error, 'error');
                               }
-                              setCustomOrgDept('');
+                              if (res.addedCount > 0) {
+                                setOrgForm(p => ({
+                                  ...p,
+                                  primaryDepartments: res.nextList,
+                                  primaryDepartmentCount: res.nextList.length,
+                                }));
+                              }
+                              if (!res.error) setCustomOrgDept('');
                             }
                           }}
                         />
@@ -4353,16 +6733,33 @@ export default function DashboardPage() {
                           type="button"
                           className="dash-btn-secondary dash-btn-sm"
                           onClick={() => {
-                            const val = customOrgDept.trim();
-                            if (val && !orgForm.primaryDepartments.includes(val)) {
-                              setOrgForm(p => ({ ...p, primaryDepartments: [...p.primaryDepartments, val] }));
+                            const deptTotal = parseInt(orgForm.departmentCount, 10) || 0;
+                            const res = appendCustomOrgDepartments(customOrgDept, orgForm.primaryDepartments, deptTotal);
+                            if (res.error) {
+                              showToast(res.error, 'error');
                             }
-                            setCustomOrgDept('');
+                            if (res.addedCount > 0) {
+                              setOrgForm(p => ({
+                                ...p,
+                                primaryDepartments: res.nextList,
+                                primaryDepartmentCount: res.nextList.length,
+                              }));
+                            }
+                            if (!res.error) setCustomOrgDept('');
                           }}
                         >
                           <Plus size={13} /> Add
                         </button>
                       </div>
+                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>
+                        Tip: You can add single or comma-separated names, then click <strong>Save Organisation Profile</strong> to save changes.
+                      </div>
+                      {(parseInt(orgForm.departmentCount, 10) || 0) > 0 &&
+                        orgForm.primaryDepartments.length > (parseInt(orgForm.departmentCount, 10) || 0) && (
+                          <div style={{ color: '#dc2626', fontSize: '0.78rem', fontWeight: 600, marginTop: '0.45rem' }}>
+                            Departments ({orgForm.primaryDepartments.length}) must be less than or equal to Number of Departments ({orgForm.departmentCount}).
+                          </div>
+                        )}
                     </div>
 
                       <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
@@ -4374,30 +6771,9 @@ export default function DashboardPage() {
                           className="dash-btn-secondary"
                           onClick={() => {
                             if (orgProfile) {
-                              setOrgForm(p => ({
-                                ...p,
-                                name: orgProfile.name || '',
-                                displayName: orgProfile.displayName || '',
-                                orgType: orgProfile.orgType || '',
-                                industry: orgProfile.industry || '',
-                                website: orgProfile.website || '',
-                                logoUrl: orgProfile.logoUrl || '',
-                                description: orgProfile.description || '',
-                                yearEstablished: orgProfile.yearEstablished || '',
-                                domain: orgProfile.domain || '',
-                                country: orgProfile.country || '',
-                                state: orgProfile.state || '',
-                                city: orgProfile.city || '',
-                                registeredAddress: orgProfile.registeredAddress || '',
-                                postalCode: orgProfile.postalCode || '',
-                                contactEmail: orgProfile.contactEmail || '',
-                                contactNumber: orgProfile.contactNumber || '',
-                                size: orgProfile.size || '',
-                                employeeCount: orgProfile.employeeCount || '',
-                                departmentCount: orgProfile.departmentCount || '',
-                                primaryDepartments: orgProfile.primaryDepartments || [],
-                              }));
+                              setOrgForm(buildOrgFormFromProfile(orgProfile));
                             }
+                            isEditingOrgRef.current = false;
                             setIsEditingOrg(false);
                           }}
                         >
@@ -4427,14 +6803,20 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              <div className="dash-panel" style={{ maxWidth: '880px' }}>
+              <div className="dash-panel" style={{ width: '100%', maxWidth: '1120px' }}>
                 <div className="dash-panel__title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <span>Personal Account Details</span>
                   {!isEditingPersonal && (
                     <button
                       type="button"
                       className="dash-btn-secondary dash-btn-sm"
-                      onClick={() => setIsEditingPersonal(true)}
+                      onClick={() => {
+                        if (user) {
+                          setProfileForm(buildProfileFormFromUser(user));
+                        }
+                        isEditingPersonalRef.current = true;
+                        setIsEditingPersonal(true);
+                      }}
                       style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
                     >
                       <Edit3 size={13} /> Edit Personal Details
@@ -4444,7 +6826,7 @@ export default function DashboardPage() {
 
                 {!isEditingPersonal ? (
                   <div className="dash-profile-display-view">
-                    <div className="dash-profile-display-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
+                    <div className="dash-profile-display-grid">
                       <div className="dash-profile-display-item">
                         <span className="dash-profile-display-label">Full Name</span>
                         <span className="dash-profile-display-value">{user?.firstName} {user?.lastName}</span>
@@ -4455,7 +6837,7 @@ export default function DashboardPage() {
                       </div>
                       <div className="dash-profile-display-item">
                         <span className="dash-profile-display-label">Department</span>
-                        <span className="dash-profile-display-value">{user?.department || 'Administration'}</span>
+                        <span className="dash-profile-display-value">{user?.department || '—'}</span>
                       </div>
                       <div className="dash-profile-display-item">
                         <span className="dash-profile-display-label">Designation</span>
@@ -4499,25 +6881,67 @@ export default function DashboardPage() {
                     </div>
 
                     <div style={{ marginBottom: '0.9rem' }}>
-                      <label className="dash-label">Official Email Address (Verified)</label>
-                      <input
-                        type="email"
-                        disabled
-                        className="dash-input"
-                        value={user?.email || ''}
-                        style={{ opacity: 0.7, cursor: 'not-allowed' }}
-                      />
+                      <label className="dash-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.35rem' }}>
+                        <span>{isAdmin ? 'Official Email Address *' : 'Official Email Address (Verified)'}</span>
+                        {isAdmin && (profileForm.email || '').toLowerCase().trim() !== (user?.email || '').toLowerCase().trim() && (
+                          <span style={{ fontSize: '0.72rem', color: 'var(--brand-accent)', fontWeight: 700 }}>
+                            Requires OTP verification on new email
+                          </span>
+                        )}
+                      </label>
+                      {isAdmin ? (
+                        <>
+                          <input
+                            type="email"
+                            required
+                            className="dash-input"
+                            value={profileForm.email}
+                            onChange={e => setProfileForm(p => ({ ...p, email: e.target.value }))}
+                            placeholder="admin@domain.com"
+                          />
+                          <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', display: 'block', marginTop: '0.3rem' }}>
+                            If you edit your email address, a 6-digit OTP will be sent to the new address for verification.
+                          </span>
+                        </>
+                      ) : (
+                        <input
+                          type="email"
+                          disabled
+                          className="dash-input"
+                          value={user?.email || ''}
+                          style={{ opacity: 0.7, cursor: 'not-allowed' }}
+                        />
+                      )}
                     </div>
 
                     <div className="dash-form-grid" style={{ marginBottom: '0.9rem' }}>
                       <div>
                         <label className="dash-label">Department</label>
-                        <input
-                          type="text"
-                          className="dash-input"
-                          value={profileForm.department}
-                          onChange={e => setProfileForm(p => ({ ...p, department: e.target.value }))}
-                        />
+                        {configuredDepartments.length > 0 ? (
+                          <select
+                            className="dash-select"
+                            value={
+                              resolveCanonicalDepartment(profileForm.department, {
+                                primaryDepartments: configuredDepartments,
+                              }).canonical
+                            }
+                            onChange={e => setProfileForm(p => ({ ...p, department: e.target.value }))}
+                          >
+                            <option value="">Select department</option>
+                            {configuredDepartments.map(dept => (
+                              <option key={dept} value={dept}>
+                                {dept}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            className="dash-input"
+                            value={profileForm.department}
+                            onChange={e => setProfileForm(p => ({ ...p, department: e.target.value }))}
+                          />
+                        )}
                       </div>
                       <div>
                         <label className="dash-label">Designation</label>
@@ -4531,32 +6955,38 @@ export default function DashboardPage() {
                     </div>
 
                     <div style={{ marginBottom: '1.25rem' }}>
-                      <label className="dash-label">Contact Phone</label>
+                      <label className="dash-label">Contact Phone (10 Digits)</label>
                       <input
                         type="tel"
+                        maxLength={10}
                         className="dash-input"
+                        placeholder="Enter 10-digit phone number"
                         value={profileForm.phone}
-                        onChange={e => setProfileForm(p => ({ ...p, phone: e.target.value }))}
+                        onChange={e =>
+                          setProfileForm(p => ({
+                            ...p,
+                            phone: e.target.value.replace(/\D/g, '').slice(0, 10),
+                          }))
+                        }
                       />
                     </div>
 
                     <div style={{ display: 'flex', gap: '0.75rem' }}>
                       <button type="submit" className="dash-btn-primary" disabled={savingProfile}>
-                        {savingProfile ? 'Saving...' : 'Update Personal Profile'}
+                        {savingProfile
+                          ? 'Processing...'
+                          : isAdmin && (profileForm.email || '').toLowerCase().trim() !== (user?.email || '').toLowerCase().trim()
+                          ? 'Verify New Email & Update'
+                          : 'Update Personal Profile'}
                       </button>
                       <button
                         type="button"
                         className="dash-btn-secondary"
                         onClick={() => {
                           if (user) {
-                            setProfileForm({
-                              firstName: user.firstName || '',
-                              lastName: user.lastName || '',
-                              department: user.department || '',
-                              designation: user.designation || '',
-                              phone: user.phone || '',
-                            });
+                            setProfileForm(buildProfileFormFromUser(user));
                           }
+                          isEditingPersonalRef.current = false;
                           setIsEditingPersonal(false);
                         }}
                       >
@@ -4566,6 +6996,53 @@ export default function DashboardPage() {
                   </form>
                 )}
               </div>
+
+              <div
+                style={{
+                  width: '100%',
+                  maxWidth: '1120px',
+                  marginTop: '1rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.75rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <button
+                  type="button"
+                  className="dash-btn-primary"
+                  onClick={openChangePasswordModal}
+                >
+                  <Lock size={14} /> Change Password
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn-danger"
+                  onClick={openDeleteAccountModal}
+                >
+                  <Trash2 size={14} /> Delete Account
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ══════════════════════════════════════════════════════════
+              VIEW 8: POLICY CONSULTATION ANALYSIS
+             ══════════════════════════════════════════════════════════ */}
+          {activeView === 'analysis' && (
+            <div className="animate-fade-in">
+              <CampaignAnalysisSkeleton
+                campaigns={campaigns}
+                selectedCampaignId={selectedAnalysisCampaignId}
+                analysisTrigger={analysisTrigger}
+                onAnalysisTriggerConsumed={() => setAnalysisTrigger(null)}
+                onSelectCampaign={setSelectedAnalysisCampaignId}
+                onNavigateToCampaigns={() => setActiveView('my_campaigns')}
+                onAnalysisUpdated={() => refreshAllData(true)}
+                onNotify={(msg, type) => showToast(msg, type)}
+                orgLogoUrl={orgProfile?.logoUrl || user?.logoUrl || ''}
+                orgName={orgProfile?.name || user?.orgName || ''}
+              />
             </div>
           )}
         </main>
@@ -4593,11 +7070,13 @@ export default function DashboardPage() {
               </button>
             </div>
 
-            <form onSubmit={handleInviteManager}>
+            <form onSubmit={handleInviteManager} autoComplete="off">
               <div style={{ marginBottom: '0.9rem' }}>
                 <label className="dash-label">Full Name *</label>
                 <input
                   type="text"
+                  name="manager_full_name"
+                  autoComplete="off"
                   required
                   className="dash-input"
                   placeholder="Enter full name"
@@ -4618,6 +7097,8 @@ export default function DashboardPage() {
                 <label className="dash-label">Official Email Address *</label>
                 <input
                   type="email"
+                  name="manager_official_email"
+                  autoComplete="off"
                   required
                   className="dash-input"
                   placeholder="user@domain.in"
@@ -4637,17 +7118,40 @@ export default function DashboardPage() {
               <div className="dash-form-grid" style={{ marginBottom: '0.9rem' }}>
                 <div>
                   <label className="dash-label">Department *</label>
-                  <input
-                    type="text"
-                    required
-                    className="dash-input"
-                    placeholder="Enter department"
-                    value={inviteManagerForm.department}
-                    onChange={e => {
-                      setInviteManagerForm(p => ({ ...p, department: e.target.value }));
-                      if (inviteManagerErrors.department) setInviteManagerErrors(p => ({ ...p, department: '' }));
-                    }}
-                  />
+                  {configuredDepartments.length > 0 ? (
+                    <select
+                      required
+                      className="dash-select"
+                      value={
+                        resolveCanonicalDepartment(inviteManagerForm.department, {
+                          primaryDepartments: configuredDepartments,
+                        }).canonical
+                      }
+                      onChange={e => {
+                        setInviteManagerForm(p => ({ ...p, department: e.target.value }));
+                        if (inviteManagerErrors.department) setInviteManagerErrors(p => ({ ...p, department: '' }));
+                      }}
+                    >
+                      <option value="">Select department</option>
+                      {configuredDepartments.map(dept => (
+                        <option key={dept} value={dept}>
+                          {dept}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      className="dash-input"
+                      placeholder="Enter department"
+                      value={inviteManagerForm.department}
+                      onChange={e => {
+                        setInviteManagerForm(p => ({ ...p, department: e.target.value }));
+                        if (inviteManagerErrors.department) setInviteManagerErrors(p => ({ ...p, department: '' }));
+                      }}
+                    />
+                  )}
                   {inviteManagerErrors.department && (
                     <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
                       {inviteManagerErrors.department}
@@ -4686,7 +7190,10 @@ export default function DashboardPage() {
                     placeholder="Enter 10-digit phone number"
                     value={inviteManagerForm.phone}
                     onChange={e => {
-                      setInviteManagerForm(p => ({ ...p, phone: e.target.value }));
+                      setInviteManagerForm(p => ({
+                        ...p,
+                        phone: e.target.value.replace(/\D/g, '').slice(0, 10),
+                      }));
                       if (inviteManagerErrors.phone) setInviteManagerErrors(p => ({ ...p, phone: '' }));
                     }}
                   />
@@ -4748,7 +7255,7 @@ export default function DashboardPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setShowBulkManagerCsvModal(false)}
+                onClick={closeBulkManagerCsvModal}
                 style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
               >
                 <X size={20} />
@@ -4759,6 +7266,7 @@ export default function DashboardPage() {
               <label className="dash-btn-primary dash-btn-sm" style={{ cursor: 'pointer' }}>
                 <Upload size={14} /> Choose Excel / CSV File
                 <input
+                  ref={managerFileInputRef}
                   type="file"
                   accept=".csv, .xlsx, .xls, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel, text/csv"
                   onChange={handleManagerCsvFileUpload}
@@ -4772,14 +7280,14 @@ export default function DashboardPage() {
                   className="dash-btn-secondary dash-btn-sm"
                   onClick={handleDownloadSampleManagerExcel}
                 >
-                  <Download size={13} /> Sample Excel (.xlsx)
+                  <Download size={13} /> Template Excel (.xlsx)
                 </button>
                 <button
                   type="button"
                   className="dash-btn-secondary dash-btn-sm"
                   onClick={handleDownloadSampleManagerCsv}
                 >
-                  <Download size={13} /> Sample CSV
+                  <Download size={13} /> Template CSV
                 </button>
               </div>
             </div>
@@ -4792,14 +7300,18 @@ export default function DashboardPage() {
                 marginBottom: '1rem',
                 padding: '0.35rem 0.75rem',
                 borderRadius: '6px',
-                background: 'rgba(34, 197, 94, 0.08)',
-                border: '1px solid rgba(34, 197, 94, 0.25)',
-                color: 'var(--sentiment-positive, #15803d)',
+                background: managerCsvPreviewRows.some(r => r.isExistingDuplicate) ? 'rgba(245, 158, 11, 0.1)' : 'rgba(34, 197, 94, 0.08)',
+                border: managerCsvPreviewRows.some(r => r.isExistingDuplicate) ? '1px solid rgba(245, 158, 11, 0.3)' : '1px solid rgba(34, 197, 94, 0.25)',
+                color: managerCsvPreviewRows.some(r => r.isExistingDuplicate) ? '#b45309' : 'var(--sentiment-positive, #15803d)',
                 fontSize: '0.8rem',
                 fontWeight: '600'
               }}>
                 <CheckCircle2 size={14} />
-                <span>Loaded File: <strong>{managerUploadedFileName}</strong> ({managerCsvPreviewRows.filter(r => r.isValid).length} valid of {managerCsvPreviewRows.length} rows ready)</span>
+                <span>
+                  Loaded File: <strong>{managerUploadedFileName}</strong> ({managerCsvPreviewRows.filter(r => r.isValid).length} new
+                  {managerCsvPreviewRows.some(r => r.isExistingDuplicate) ? `, ${managerCsvPreviewRows.filter(r => r.isExistingDuplicate).length} duplicate with existing` : ''}
+                  {managerCsvPreviewRows.some(r => !r.isValid && !r.isExistingDuplicate) ? `, ${managerCsvPreviewRows.filter(r => !r.isValid && !r.isExistingDuplicate).length} invalid/repeated` : ''} of {managerCsvPreviewRows.length} rows)
+                </span>
               </div>
             )}
 
@@ -4849,19 +7361,32 @@ export default function DashboardPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {managerCsvPreviewRows.map((r, i) => (
-                        <tr key={i} style={{ background: r.isValid ? 'transparent' : 'rgba(239, 68, 68, 0.05)' }}>
-                          <td style={{ fontWeight: '600' }}>{r.fullName || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
-                          <td>{r.email || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
-                          <td>{r.department || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
-                          <td>{r.designation || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
+                      {managerCsvPreviewRows.map((r, i) => {
+                        const deptAllowed = isDepartmentAllowedForRow(r, orgProfile || user);
+                        return (
+                          <tr key={i} style={{ background: r.isValid && deptAllowed ? 'transparent' : 'rgba(239, 68, 68, 0.05)' }}>
+                            <td style={{ fontWeight: '600' }}>{r.fullName || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
+                            <td>{r.email || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
+                            <td>
+                              {r.department ? (
+                                <span style={{ color: deptAllowed ? 'inherit' : '#b91c1c', fontWeight: deptAllowed ? 400 : 600 }}>
+                                  {r.department}
+                                  {!deptAllowed && (
+                                    <span style={{ display: 'block', fontSize: '0.7rem', color: '#dc2626' }}>Not in org list</span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span style={{ color: '#ef4444' }}>Missing</span>
+                              )}
+                            </td>
+                            <td>{r.designation || <span style={{ color: '#ef4444' }}>Missing</span>}</td>
                           <td>
                             <span style={{ fontFamily: 'monospace', fontWeight: 600, color: r.isValid ? 'inherit' : '#ef4444' }}>
                               {r.phone || r.contactRaw || 'Missing'}
                             </span>
                           </td>
                           <td>
-                            {r.isValid ? (
+                            {r.isValid && deptAllowed ? (
                               <span style={{
                                 display: 'inline-flex',
                                 alignItems: 'center',
@@ -4874,6 +7399,20 @@ export default function DashboardPage() {
                                 borderRadius: '6px'
                               }}>
                                 <Check size={11} /> Ready
+                              </span>
+                            ) : !deptAllowed ? (
+                              <span style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.25rem',
+                                color: '#b45309',
+                                fontSize: '0.75rem',
+                                fontWeight: 700,
+                                background: 'rgba(245, 158, 11, 0.12)',
+                                padding: '0.2rem 0.55rem',
+                                borderRadius: '6px'
+                              }}>
+                                <AlertCircle size={11} /> Unmatched Dept
                               </span>
                             ) : (
                               <span style={{
@@ -4892,9 +7431,46 @@ export default function DashboardPage() {
                             )}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
+                </div>
+              </div>
+            )}
+
+            {!managerBulkDeptEval.valid && (
+              <div
+                style={{
+                  marginBottom: '0.9rem',
+                  padding: '0.85rem 0.95rem',
+                  borderRadius: '8px',
+                  background: 'rgba(239, 68, 68, 0.08)',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  color: '#b91c1c',
+                  fontSize: '0.82rem',
+                  fontWeight: 500,
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.55rem' }}>
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '3px' }} />
+                  <div style={{ flex: 1 }}>
+                    {managerBulkDeptEval.notAllowedText && managerBulkDeptEval.allowedText ? (
+                      <>
+                        <p style={{ margin: '0 0 0.45rem 0', fontWeight: 600 }}>
+                          {eligibleMatchedManagerRows.length > 0
+                            ? `Upload blocked for unmatched rows: ${managerBulkDeptEval.notAllowedText} (${eligibleMatchedManagerRows.length} matched record(s) ready to import).`
+                            : `Upload blocked: ${managerBulkDeptEval.notAllowedText}`}
+                        </p>
+                        <p style={{ margin: 0, color: '#991b1b' }}>
+                          {managerBulkDeptEval.allowedText}
+                        </p>
+                      </>
+                    ) : (
+                      <p style={{ margin: 0, fontWeight: 600 }}>{managerBulkDeptEval.error}</p>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -4903,24 +7479,35 @@ export default function DashboardPage() {
               <button
                 type="button"
                 className="dash-btn-secondary"
-                onClick={() => setShowBulkManagerCsvModal(false)}
+                onClick={closeBulkManagerCsvModal}
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                className="dash-btn-primary"
-                disabled={managerCsvPreviewRows.filter(r => r.isValid).length === 0 || importingManagerCsv}
-                onClick={handleConfirmManagerCsvImport}
-              >
-                {importingManagerCsv ? (
-                  <>
-                    <RotateCw size={14} className="spin" /> Importing &amp; Dispatching Invites...
-                  </>
-                ) : (
-                  `Import & Invite ${managerCsvPreviewRows.filter(r => r.isValid).length} Manager(s)`
-                )}
-              </button>
+              {(() => {
+                const matchedNew = eligibleMatchedManagerRows.filter(r => r.isValid);
+                const matchedDup = eligibleMatchedManagerRows.filter(r => r.isExistingDuplicate);
+                const hasAllowedRows = matchedNew.length + matchedDup.length > 0;
+                const blockedWithoutUnknown =
+                  !managerBulkDeptEval.valid && (managerBulkDeptEval.unknownDepts?.length || 0) === 0;
+                return (
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={!hasAllowedRows || importingManagerCsv || blockedWithoutUnknown}
+                    onClick={handleConfirmManagerCsvImport}
+                  >
+                    {importingManagerCsv ? (
+                      <>
+                        <RotateCw size={14} className="spin" /> Importing &amp; Dispatching Invites...
+                      </>
+                    ) : matchedDup.length > 0 ? (
+                      `Continue Import (${matchedNew.length} New, ${matchedDup.length} Duplicates)`
+                    ) : (
+                      `Import & Invite ${matchedNew.length} Manager(s)`
+                    )}
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -4969,13 +7556,33 @@ export default function DashboardPage() {
               <div className="dash-form-grid" style={{ marginBottom: '0.9rem' }}>
                 <div>
                   <label className="dash-label">Department *</label>
-                  <input
-                    type="text"
-                    required
-                    className="dash-input"
-                    value={editManagerForm.department}
-                    onChange={e => setEditManagerForm(p => ({ ...p, department: e.target.value }))}
-                  />
+                  {configuredDepartments.length > 0 ? (
+                    <select
+                      required
+                      className="dash-select"
+                      value={
+                        resolveCanonicalDepartment(editManagerForm.department, {
+                          primaryDepartments: configuredDepartments,
+                        }).canonical
+                      }
+                      onChange={e => setEditManagerForm(p => ({ ...p, department: e.target.value }))}
+                    >
+                      <option value="">Select department</option>
+                      {configuredDepartments.map(dept => (
+                        <option key={dept} value={dept}>
+                          {dept}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      className="dash-input"
+                      value={editManagerForm.department}
+                      onChange={e => setEditManagerForm(p => ({ ...p, department: e.target.value }))}
+                    />
+                  )}
                 </div>
                 <div>
                   <label className="dash-label">Designation</label>
@@ -4989,12 +7596,19 @@ export default function DashboardPage() {
               </div>
 
               <div style={{ marginBottom: '1.25rem' }}>
-                <label className="dash-label">Contact Number</label>
+                <label className="dash-label">Contact Number (10 Digits)</label>
                 <input
                   type="tel"
+                  maxLength={10}
                   className="dash-input"
+                  placeholder="Enter 10-digit phone number"
                   value={editManagerForm.phone}
-                  onChange={e => setEditManagerForm(p => ({ ...p, phone: e.target.value }))}
+                  onChange={e =>
+                    setEditManagerForm(p => ({
+                      ...p,
+                      phone: e.target.value.replace(/\D/g, '').slice(0, 10),
+                    }))
+                  }
                 />
               </div>
 
@@ -5040,236 +7654,290 @@ export default function DashboardPage() {
             </div>
 
             <form onSubmit={handleSaveStakeholder}>
-              <div className="dash-form-section-title">Personal Information</div>
-              <div className="dash-form-grid">
-                <div>
-                  <label className="dash-label">Full Name *</label>
-                  <input
-                    type="text"
-                    className="dash-input"
-                    placeholder="Enter full name"
-                    value={stakeholderForm.fullName}
-                    onChange={e => {
-                      setStakeholderForm(p => ({ ...p, fullName: e.target.value }));
-                      if (stakeholderFormErrors.fullName) setStakeholderFormErrors(p => ({ ...p, fullName: null }));
-                    }}
-                    style={stakeholderFormErrors.fullName ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                  />
-                  {stakeholderFormErrors.fullName && (
-                    <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                      {stakeholderFormErrors.fullName}
-                    </span>
-                  )}
-                </div>
-                <div>
-                  <label className="dash-label">Official Work Email Address *</label>
-                  <input
-                    type="email"
-                    className="dash-input"
-                    placeholder="user@domain.in"
-                    value={stakeholderForm.email}
-                    onChange={e => {
-                      setStakeholderForm(p => ({ ...p, email: e.target.value }));
-                      if (stakeholderFormErrors.email) setStakeholderFormErrors(p => ({ ...p, email: null }));
-                    }}
-                    style={stakeholderFormErrors.email ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                  />
-                  {stakeholderFormErrors.email && (
-                    <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                      {stakeholderFormErrors.email}
-                    </span>
-                  )}
-                </div>
-                <div>
-                  <label className="dash-label">Alternate Email Address (Optional)</label>
-                  <input
-                    type="email"
-                    className="dash-input"
-                    placeholder="user@example.com"
-                    value={stakeholderForm.alternateEmail}
-                    onChange={e => {
-                      setStakeholderForm(p => ({ ...p, alternateEmail: e.target.value }));
-                      if (stakeholderFormErrors.alternateEmail) setStakeholderFormErrors(p => ({ ...p, alternateEmail: null }));
-                    }}
-                    style={stakeholderFormErrors.alternateEmail ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                  />
-                  {stakeholderFormErrors.alternateEmail && (
-                    <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                      {stakeholderFormErrors.alternateEmail}
-                    </span>
-                  )}
-                </div>
-                <div>
-                  <label className="dash-label">Contact Number (Optional)</label>
-                  <input
-                    type="tel"
-                    className="dash-input"
-                    placeholder="Enter 10-digit phone number"
-                    value={stakeholderForm.contact}
-                    onChange={e => {
-                      setStakeholderForm(p => ({ ...p, contact: e.target.value }));
-                      if (stakeholderFormErrors.contact) setStakeholderFormErrors(p => ({ ...p, contact: null }));
-                    }}
-                    style={stakeholderFormErrors.contact ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                  />
-                  {stakeholderFormErrors.contact && (
-                    <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                      {stakeholderFormErrors.contact}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="dash-form-section-title">Organisational Information</div>
               {(() => {
                 const isExternalCategory = ['Customer', 'Supplier', 'External Partner', 'Other'].includes(stakeholderForm.category);
+                const isCustomerCategory = stakeholderForm.category === 'Customer';
+                const registeredDomain = (orgProfile?.domain || user?.domain || '').toLowerCase().trim().replace(/^@/, '');
                 return (
-                  <div className="dash-form-grid">
-                    <div>
-                      <label className="dash-label">
-                        {isExternalCategory ? 'Department (Optional for External)' : 'Department *'}
-                      </label>
-                      <input
-                        type="text"
-                        className="dash-input"
-                        placeholder={isExternalCategory ? 'e.g. Client Accounts / External (Optional)' : 'e.g. Computer Science / HR / Finance'}
-                        value={stakeholderForm.department}
-                        onChange={e => {
-                          setStakeholderForm(p => ({ ...p, department: e.target.value }));
-                          if (stakeholderFormErrors.department) setStakeholderFormErrors(p => ({ ...p, department: null }));
-                        }}
-                        style={stakeholderFormErrors.department ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                      />
-                      {stakeholderFormErrors.department && (
-                        <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                          {stakeholderFormErrors.department}
-                        </span>
-                      )}
+                  <>
+                    <div className="dash-form-section-title">Stakeholder Classification</div>
+                    <div className="dash-form-grid" style={{ marginBottom: '0.85rem' }}>
+                      <div>
+                        <label className="dash-label">Stakeholder Category *</label>
+                        <select
+                          className="dash-select"
+                          value={stakeholderForm.category}
+                          onChange={e => {
+                            const cat = e.target.value;
+                            setStakeholderForm(p => ({ ...p, category: cat }));
+                            if (['Customer', 'Supplier', 'External Partner', 'Other'].includes(cat)) {
+                              setStakeholderFormErrors(p => ({
+                                ...p,
+                                department: null,
+                                designation: null,
+                                email: null,
+                                alternateEmail: null,
+                              }));
+                            } else {
+                              setStakeholderFormErrors(p => ({ ...p, email: null, alternateEmail: null }));
+                            }
+                          }}
+                        >
+                          {PRESET_CATEGORIES.map(c => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                          <option value="CUSTOM">+ Type Custom Category...</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="dash-label">Employee / Stakeholder ID *</label>
+                        <input
+                          type="text"
+                          className="dash-input"
+                          placeholder="e.g. EMP-1001"
+                          value={stakeholderForm.employeeId}
+                          onChange={e => {
+                            setStakeholderForm(p => ({ ...p, employeeId: e.target.value }));
+                            if (stakeholderFormErrors.employeeId) setStakeholderFormErrors(p => ({ ...p, employeeId: null }));
+                          }}
+                          style={stakeholderFormErrors.employeeId ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.employeeId && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.employeeId}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div>
-                      <label className="dash-label">
-                        {isExternalCategory ? 'Designation (Optional for External)' : 'Designation *'}
-                      </label>
-                      <input
-                        type="text"
-                        className="dash-input"
-                        placeholder={isExternalCategory ? 'e.g. Customer / Vendor Representative (Optional)' : 'e.g. Professor / Senior Analyst'}
-                        value={stakeholderForm.designation}
-                        onChange={e => {
-                          setStakeholderForm(p => ({ ...p, designation: e.target.value }));
-                          if (stakeholderFormErrors.designation) setStakeholderFormErrors(p => ({ ...p, designation: null }));
-                        }}
-                        style={stakeholderFormErrors.designation ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                      />
-                      {stakeholderFormErrors.designation && (
-                        <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                          {stakeholderFormErrors.designation}
-                        </span>
-                      )}
-                    </div>
-                    <div>
-                      <label className="dash-label">Stakeholder Category *</label>
-                      <select
-                        className="dash-select"
-                        value={stakeholderForm.category}
-                        onChange={e => {
-                          const cat = e.target.value;
-                          setStakeholderForm(p => ({ ...p, category: cat }));
-                          if (['Customer', 'Supplier', 'External Partner', 'Other'].includes(cat)) {
-                            setStakeholderFormErrors(p => ({ ...p, department: null, designation: null }));
+
+                    {stakeholderForm.category === 'CUSTOM' && (
+                      <div style={{ marginBottom: '0.85rem' }}>
+                        <label className="dash-label">Custom Stakeholder Category *</label>
+                        <input
+                          type="text"
+                          className="dash-input"
+                          placeholder="Enter custom category (e.g. Alumni, Board Member, Legal Counsel)..."
+                          value={stakeholderForm.customCategory}
+                          onChange={e => {
+                            setStakeholderForm(p => ({ ...p, customCategory: e.target.value }));
+                            if (stakeholderFormErrors.customCategory) setStakeholderFormErrors(p => ({ ...p, customCategory: null }));
+                          }}
+                          style={stakeholderFormErrors.customCategory ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.customCategory && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.customCategory}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="dash-form-section-title">Personal Information</div>
+                    <div className="dash-form-grid">
+                      <div>
+                        <label className="dash-label">Full Name *</label>
+                        <input
+                          type="text"
+                          className="dash-input"
+                          placeholder="Enter full name"
+                          value={stakeholderForm.fullName}
+                          onChange={e => {
+                            setStakeholderForm(p => ({ ...p, fullName: e.target.value }));
+                            if (stakeholderFormErrors.fullName) setStakeholderFormErrors(p => ({ ...p, fullName: null }));
+                          }}
+                          style={stakeholderFormErrors.fullName ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.fullName && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.fullName}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <label className="dash-label">
+                          {isCustomerCategory
+                            ? 'Official Work Email Address (Optional)'
+                            : 'Official Work Email Address *'}
+                        </label>
+                        <input
+                          type="email"
+                          className="dash-input"
+                          placeholder={
+                            isCustomerCategory
+                              ? 'e.g. name@company.com (Optional)'
+                              : registeredDomain
+                                ? `user@${registeredDomain}`
+                                : 'user@domain.in'
                           }
-                        }}
-                      >
-                        {PRESET_CATEGORIES.map(c => (
-                          <option key={c} value={c}>
-                            {c}
-                          </option>
-                        ))}
-                        <option value="CUSTOM">+ Type Custom Category...</option>
-                      </select>
+                          value={stakeholderForm.email}
+                          onChange={e => {
+                            setStakeholderForm(p => ({ ...p, email: e.target.value }));
+                            if (stakeholderFormErrors.email) setStakeholderFormErrors(p => ({ ...p, email: null }));
+                          }}
+                          style={stakeholderFormErrors.email ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.email ? (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.email}
+                          </span>
+                        ) : registeredDomain && !isExternalCategory ? (
+                          <span style={{ color: 'var(--text-muted)', fontSize: '0.72rem', marginTop: '0.25rem', display: 'block' }}>
+                            Must use registered domain @{registeredDomain}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div>
+                        <label className="dash-label">
+                          {isCustomerCategory
+                            ? stakeholderForm.email?.trim()
+                              ? 'Email Address (Optional)'
+                              : 'Email Address *'
+                            : 'Alternate Email Address (Optional)'}
+                        </label>
+                        <input
+                          type="email"
+                          className="dash-input"
+                          placeholder={isCustomerCategory ? 'e.g. name@gmail.com' : 'user@example.com'}
+                          value={stakeholderForm.alternateEmail}
+                          onChange={e => {
+                            setStakeholderForm(p => ({ ...p, alternateEmail: e.target.value }));
+                            if (stakeholderFormErrors.alternateEmail) setStakeholderFormErrors(p => ({ ...p, alternateEmail: null }));
+                          }}
+                          style={stakeholderFormErrors.alternateEmail ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.alternateEmail && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.alternateEmail}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <label className="dash-label">Contact Number * (10 Digits)</label>
+                        <input
+                          type="tel"
+                          maxLength={10}
+                          className="dash-input"
+                          placeholder="Enter 10-digit phone number"
+                          value={stakeholderForm.contact}
+                          onChange={e => {
+                            setStakeholderForm(p => ({
+                              ...p,
+                              contact: e.target.value.replace(/\D/g, '').slice(0, 10),
+                            }));
+                            if (stakeholderFormErrors.contact) setStakeholderFormErrors(p => ({ ...p, contact: null }));
+                          }}
+                          style={stakeholderFormErrors.contact ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.contact && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.contact}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div>
-                      <label className="dash-label">Employee / Stakeholder ID (Optional)</label>
-                      <input
-                        type="text"
-                        className="dash-input"
-                        placeholder="e.g. EMP-1001"
-                        value={stakeholderForm.employeeId}
-                        onChange={e => setStakeholderForm(p => ({ ...p, employeeId: e.target.value }))}
-                      />
+
+                    <div className="dash-form-section-title">Organisational Information</div>
+                    <div className="dash-form-grid">
+                      <div>
+                        <label className="dash-label">
+                          {isExternalCategory ? 'Department (Optional)' : 'Department *'}
+                        </label>
+                        {configuredDepartments.length > 0 ? (
+                          <select
+                            className="dash-select"
+                            value={
+                              resolveCanonicalDepartment(stakeholderForm.department, {
+                                primaryDepartments: configuredDepartments,
+                              }).canonical
+                            }
+                            onChange={e => {
+                              setStakeholderForm(p => ({ ...p, department: e.target.value }));
+                              if (stakeholderFormErrors.department) setStakeholderFormErrors(p => ({ ...p, department: null }));
+                            }}
+                            style={stakeholderFormErrors.department ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                          >
+                            <option value="">Select department</option>
+                            {configuredDepartments.map(dept => (
+                              <option key={dept} value={dept}>
+                                {dept}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            className="dash-input"
+                            placeholder={isExternalCategory ? 'e.g. Client Accounts' : 'e.g. Computer Science / HR / Finance'}
+                            value={stakeholderForm.department}
+                            onChange={e => {
+                              setStakeholderForm(p => ({ ...p, department: e.target.value }));
+                              if (stakeholderFormErrors.department) setStakeholderFormErrors(p => ({ ...p, department: null }));
+                            }}
+                            style={stakeholderFormErrors.department ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                          />
+                        )}
+                        {stakeholderFormErrors.department && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.department}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <label className="dash-label">
+                          {isExternalCategory ? 'Designation (Optional)' : 'Designation *'}
+                        </label>
+                        <input
+                          type="text"
+                          className="dash-input"
+                          placeholder={isExternalCategory ? 'e.g. Customer / Vendor' : 'e.g. Professor / Senior Analyst'}
+                          value={stakeholderForm.designation}
+                          onChange={e => {
+                            setStakeholderForm(p => ({ ...p, designation: e.target.value }));
+                            if (stakeholderFormErrors.designation) setStakeholderFormErrors(p => ({ ...p, designation: null }));
+                          }}
+                          style={stakeholderFormErrors.designation ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
+                        />
+                        {stakeholderFormErrors.designation && (
+                          <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                            {stakeholderFormErrors.designation}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  </>
                 );
               })()}
 
-              {stakeholderForm.category === 'CUSTOM' && (
-                <div style={{ marginTop: '0.75rem' }}>
-                  <label className="dash-label">Custom Stakeholder Category *</label>
-                  <input
-                    type="text"
-                    className="dash-input"
-                    placeholder="Enter custom category (e.g. Alumni, Board Member, Legal Counsel)..."
-                    value={stakeholderForm.customCategory}
-                    onChange={e => {
-                      setStakeholderForm(p => ({ ...p, customCategory: e.target.value }));
-                      if (stakeholderFormErrors.customCategory) setStakeholderFormErrors(p => ({ ...p, customCategory: null }));
-                    }}
-                    style={stakeholderFormErrors.customCategory ? { borderColor: '#ef4444', boxShadow: '0 0 0 1px #ef4444' } : {}}
-                  />
-                  {stakeholderFormErrors.customCategory && (
-                    <span style={{ color: '#ef4444', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                      {stakeholderFormErrors.customCategory}
-                    </span>
-                  )}
-                </div>
-              )}
-
-              <div className="dash-form-section-title">Account &amp; Participation Status</div>
-              <div className="dash-form-grid" style={{ marginBottom: '1.25rem' }}>
-                <div>
-                  <label className="dash-label">Stakeholder Status</label>
-                  {editingStakeholder ? (
-                    <select
-                      className="dash-select"
-                      value={stakeholderForm.status}
-                      onChange={e => setStakeholderForm(p => ({ ...p, status: e.target.value }))}
-                    >
-                      <option value="Active">Active (Verified &amp; Selectable)</option>
-                      <option value="Inactive">Inactive (Excluded from new consultations)</option>
-                      <option value="Not Registered">Not Registered (Awaiting verification)</option>
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      disabled
-                      className="dash-input"
-                      value="Not Registered (Verification email dispatched upon save)"
-                      style={{ opacity: 0.8, fontWeight: '600' }}
-                    />
-                  )}
-                </div>
-                <div>
-                  <label className="dash-label">Additional Notes (Optional)</label>
-                  <input
-                    type="text"
-                    className="dash-input"
-                    placeholder="Committee membership or notes..."
-                    value={stakeholderForm.notes}
-                    onChange={e => setStakeholderForm(p => ({ ...p, notes: e.target.value }))}
-                  />
-                </div>
+              <div style={{ marginTop: '0.85rem', marginBottom: '1.25rem' }}>
+                <label className="dash-label">Additional Notes (Optional)</label>
+                <input
+                  type="text"
+                  className="dash-input"
+                  placeholder="Committee membership or notes..."
+                  value={stakeholderForm.notes}
+                  onChange={e => setStakeholderForm(p => ({ ...p, notes: e.target.value }))}
+                />
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
                 <button
                   type="button"
                   className="dash-btn-secondary"
+                  disabled={savingStakeholder}
                   onClick={() => setShowStakeholderModal(false)}
                 >
                   Cancel
                 </button>
-                <button type="submit" className="dash-btn-primary">
-                  {editingStakeholder ? 'Update Stakeholder' : 'Save Stakeholder'}
+                <button type="submit" className="dash-btn-primary" disabled={savingStakeholder}>
+                  {savingStakeholder
+                    ? editingStakeholder
+                      ? 'Updating...'
+                      : 'Saving...'
+                    : editingStakeholder
+                      ? 'Update Stakeholder'
+                      : 'Save Stakeholder'}
                 </button>
               </div>
             </form>
@@ -5292,7 +7960,7 @@ export default function DashboardPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setShowBulkCsvModal(false)}
+                onClick={closeBulkCsvModal}
                 style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
               >
                 <X size={20} />
@@ -5304,6 +7972,7 @@ export default function DashboardPage() {
                 <label className="dash-btn-primary dash-btn-sm" style={{ cursor: 'pointer' }}>
                   <Upload size={14} /> Choose Excel / CSV File
                   <input
+                    ref={stakeholderFileInputRef}
                     type="file"
                     accept=".csv, .xlsx, .xls, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel, text/csv"
                     onChange={handleCsvFileUpload}
@@ -5318,14 +7987,14 @@ export default function DashboardPage() {
                   className="dash-btn-secondary dash-btn-sm"
                   onClick={handleDownloadSampleExcel}
                 >
-                  <Download size={13} /> Sample Excel (.xlsx)
+                  <Download size={13} /> Template Excel (.xlsx)
                 </button>
                 <button
                   type="button"
                   className="dash-btn-secondary dash-btn-sm"
                   onClick={handleDownloadSampleCsv}
                 >
-                  <Download size={13} /> Sample CSV
+                  <Download size={13} /> Template CSV
                 </button>
               </div>
             </div>
@@ -5338,14 +8007,18 @@ export default function DashboardPage() {
                 marginBottom: '1rem',
                 padding: '0.35rem 0.75rem',
                 borderRadius: '6px',
-                background: 'rgba(34, 197, 94, 0.08)',
-                border: '1px solid rgba(34, 197, 94, 0.25)',
-                color: 'var(--sentiment-positive, #15803d)',
+                background: csvPreviewRows.some(r => r.isExistingDuplicate) ? 'rgba(245, 158, 11, 0.1)' : 'rgba(34, 197, 94, 0.08)',
+                border: csvPreviewRows.some(r => r.isExistingDuplicate) ? '1px solid rgba(245, 158, 11, 0.3)' : '1px solid rgba(34, 197, 94, 0.25)',
+                color: csvPreviewRows.some(r => r.isExistingDuplicate) ? '#b45309' : 'var(--sentiment-positive, #15803d)',
                 fontSize: '0.8rem',
                 fontWeight: '600'
               }}>
                 <CheckCircle2 size={14} />
-                <span>Loaded File: <strong>{uploadedFileName}</strong> ({csvPreviewRows.length} valid row{csvPreviewRows.length === 1 ? '' : 's'} ready to import)</span>
+                <span>
+                  Loaded File: <strong>{uploadedFileName}</strong> ({csvPreviewRows.filter(r => r.isValid).length} new
+                  {csvPreviewRows.some(r => r.isExistingDuplicate) ? `, ${csvPreviewRows.filter(r => r.isExistingDuplicate).length} duplicate with existing` : ''}
+                  {csvPreviewRows.some(r => r.isBatchDuplicate) ? `, ${csvPreviewRows.filter(r => r.isBatchDuplicate).length} repeated in file` : ''} of {csvPreviewRows.length} rows)
+                </span>
               </div>
             )}
 
@@ -5374,13 +8047,21 @@ export default function DashboardPage() {
 
             {csvPreviewRows.length > 0 && (
               <div style={{ marginBottom: '1.25rem' }}>
-                <div style={{ fontSize: '0.82rem', fontWeight: '700', marginBottom: '0.45rem' }}>
-                  Preview Parsed Stakeholders ({csvPreviewRows.length} valid rows ready)
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div style={{ fontSize: '0.82rem', fontWeight: '700' }}>
+                    Preview Parsed Stakeholders ({csvPreviewRows.filter(r => r.isValid).length} new of {csvPreviewRows.length} rows)
+                  </div>
+                  {csvPreviewRows.some(r => r.isExistingDuplicate) && (
+                    <span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#b45309' }}>
+                      {csvPreviewRows.filter(r => r.isExistingDuplicate).length} duplicate(s) match existing directory records — you will be prompted on import.
+                    </span>
+                  )}
                 </div>
                 <div className="dash-table-wrap" style={{ maxHeight: '220px', overflowY: 'auto' }}>
                   <table className="dash-table">
                     <thead>
                       <tr>
+                        <th>Status</th>
                         <th>Full Name</th>
                         <th>Official Email</th>
                         <th>Department</th>
@@ -5390,20 +8071,94 @@ export default function DashboardPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {csvPreviewRows.map((r, i) => (
-                        <tr key={i}>
-                          <td style={{ fontWeight: '600' }}>{r.fullName}</td>
-                          <td>{r.email}</td>
-                          <td>{r.department}</td>
-                          <td>{r.designation}</td>
-                          <td>
-                            <span className="category-badge">{r.category}</span>
-                          </td>
-                          <td>{r.employeeId || '—'}</td>
-                        </tr>
-                      ))}
+                      {csvPreviewRows.map((r, i) => {
+                        const deptAllowed = isDepartmentAllowedForRow(r, orgProfile || user);
+                        return (
+                          <tr
+                            key={i}
+                            style={
+                              !deptAllowed
+                                ? { background: 'rgba(245, 158, 11, 0.08)' }
+                                : r.isExistingDuplicate
+                                  ? { background: 'rgba(245, 158, 11, 0.06)' }
+                                  : r.isBatchDuplicate
+                                    ? { opacity: 0.65, background: 'rgba(239, 68, 68, 0.05)' }
+                                    : undefined
+                            }
+                          >
+                            <td>
+                              {!deptAllowed ? (
+                                <span style={{ color: '#b45309', fontWeight: 700, fontSize: '0.72rem', whiteSpace: 'nowrap' }}>
+                                  Unmatched Dept
+                                </span>
+                              ) : r.isValid ? (
+                                <span style={{ color: '#16a34a', fontWeight: 700, fontSize: '0.73rem', whiteSpace: 'nowrap' }}>New</span>
+                              ) : r.isExistingDuplicate ? (
+                                <span style={{ color: '#b45309', fontWeight: 700, fontSize: '0.72rem' }} title={r.duplicateReason}>
+                                  Duplicate ({r.duplicateReason.includes('ID') ? 'ID' : 'Email'})
+                                </span>
+                              ) : (
+                                <span style={{ color: '#ef4444', fontWeight: 600, fontSize: '0.72rem' }} title={r.duplicateReason}>
+                                  {r.duplicateReason}
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ fontWeight: '600' }}>{r.fullName}</td>
+                            <td>{r.email}</td>
+                            <td>
+                              <span style={{ color: deptAllowed ? 'inherit' : '#b91c1c', fontWeight: deptAllowed ? 400 : 600 }}>
+                                {r.department}
+                                {!deptAllowed && (
+                                  <span style={{ display: 'block', fontSize: '0.7rem', color: '#dc2626' }}>Not in org list</span>
+                                )}
+                              </span>
+                            </td>
+                            <td>{r.designation}</td>
+                            <td>
+                              <span className="category-badge">{r.category}</span>
+                            </td>
+                            <td>{r.employeeId || '—'}</td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
+                </div>
+              </div>
+            )}
+
+            {!stakeholderBulkDeptEval.valid && (
+              <div
+                style={{
+                  marginBottom: '0.9rem',
+                  padding: '0.85rem 0.95rem',
+                  borderRadius: '8px',
+                  background: 'rgba(239, 68, 68, 0.08)',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  color: '#b91c1c',
+                  fontSize: '0.82rem',
+                  fontWeight: 500,
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.55rem' }}>
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '3px' }} />
+                  <div style={{ flex: 1 }}>
+                    {stakeholderBulkDeptEval.notAllowedText && stakeholderBulkDeptEval.allowedText ? (
+                      <>
+                        <p style={{ margin: '0 0 0.45rem 0', fontWeight: 600 }}>
+                          {eligibleMatchedStakeholderRows.length > 0
+                            ? `Upload blocked for unmatched rows: ${stakeholderBulkDeptEval.notAllowedText} (${eligibleMatchedStakeholderRows.length} matched record(s) ready to import).`
+                            : `Upload blocked: ${stakeholderBulkDeptEval.notAllowedText}`}
+                        </p>
+                        <p style={{ margin: 0, color: '#991b1b' }}>
+                          {stakeholderBulkDeptEval.allowedText}
+                        </p>
+                      </>
+                    ) : (
+                      <p style={{ margin: 0, fontWeight: 600 }}>{stakeholderBulkDeptEval.error}</p>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -5412,18 +8167,35 @@ export default function DashboardPage() {
               <button
                 type="button"
                 className="dash-btn-secondary"
-                onClick={() => setShowBulkCsvModal(false)}
+                onClick={closeBulkCsvModal}
               >
                 Cancel
               </button>
-              <button
-                type="button"
-                className="dash-btn-primary"
-                disabled={csvPreviewRows.length === 0 || importingCsv}
-                onClick={handleConfirmCsvImport}
-              >
-                {importingCsv ? 'Importing...' : `Import ${csvPreviewRows.length} Stakeholder(s)`}
-              </button>
+              {(() => {
+                const matchedNew = eligibleMatchedStakeholderRows.filter(r => r.isValid);
+                const matchedDup = eligibleMatchedStakeholderRows.filter(r => r.isExistingDuplicate);
+                const hasAllowedRows = matchedNew.length + matchedDup.length > 0;
+                const blockedWithoutUnknown =
+                  !stakeholderBulkDeptEval.valid && (stakeholderBulkDeptEval.unknownDepts?.length || 0) === 0;
+                return (
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={!hasAllowedRows || importingCsv || blockedWithoutUnknown}
+                    onClick={handleConfirmCsvImport}
+                  >
+                    {importingCsv ? (
+                      <>
+                        <RotateCw size={14} className="spin" /> Importing Stakeholders...
+                      </>
+                    ) : matchedDup.length > 0 ? (
+                      `Continue Import (${matchedNew.length} New, ${matchedDup.length} Duplicates)`
+                    ) : (
+                      `Import ${matchedNew.length} Stakeholder(s)`
+                    )}
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -5451,6 +8223,7 @@ export default function DashboardPage() {
         }}
         onResendInvitations={handleResendInvitations}
         isAdmin={isAdmin}
+        canEdit={Boolean(campaignDetails?.canEdit) || isAdmin}
         onViewResponses={openResponsesView}
         onRevertToDraft={c => {
           setShowCampaignDetailsModal(false);
@@ -5657,16 +8430,30 @@ export default function DashboardPage() {
               {editingCampaign.status === 'OPEN' ? (
                 <div style={{ marginBottom: '1.25rem' }}>
                   <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-                    This consultation is currently <strong>OPEN</strong>. Title and questions are locked to preserve deliberation integrity, but you may extend the closing date.
+                    This consultation is currently <strong>OPEN</strong>. Title and questions are locked to preserve deliberation integrity, but you may extend the closing schedule.
                   </p>
-                  <label className="dash-label">Updated Closing Date *</label>
-                  <input
-                    type="date"
-                    required
-                    className="dash-input"
-                    value={campaignForm.closingDate}
-                    onChange={e => setCampaignForm(p => ({ ...p, closingDate: e.target.value }))}
-                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 1fr', gap: '0.75rem' }}>
+                    <div>
+                      <label className="dash-label">Closing Date *</label>
+                      <input
+                        type="date"
+                        required
+                        min={getTodayIstDateStr()}
+                        className="dash-input"
+                        value={campaignForm.closingDate || ''}
+                        onChange={e => setCampaignForm(p => ({ ...p, closingDate: e.target.value }))}
+                      />
+                    </div>
+                    <div>
+                      <label className="dash-label">Closing Time *</label>
+                      <IstTimePicker
+                        required
+                        minTime={campaignForm.closingDate === getTodayIstDateStr() ? getNowIstTimeStr() : undefined}
+                        value={campaignForm.closingTime || ''}
+                        onChange={nextVal => setCampaignForm(p => ({ ...p, closingTime: nextVal }))}
+                      />
+                    </div>
+                  </div>
                 </div>
               ) : (
                 <>
@@ -5732,13 +8519,25 @@ export default function DashboardPage() {
       )}
 
       {/* ══════════════════════════════════════════════════════════════
-          MODAL 8: DELETE CAMPAIGN WITH AUDIT REASON
+          MODAL 8: DELETE CAMPAIGN / REQUEST ACTIVE OR COMPLETED CAMPAIGN DELETION
          ══════════════════════════════════════════════════════════════ */}
-      {showDeleteCampaignModal && deletingCampaign && (
+      {showDeleteCampaignModal && deletingCampaign && (() => {
+        const isDraftStatus = deletingCampaign.status === 'DRAFT';
+        const isManagerRequest = !isAdmin && (deletingCampaign.status === 'OPEN' || deletingCampaign.status === 'CLOSED');
+        const statusWord = deletingCampaign.status === 'CLOSED' ? 'completed' : 'active';
+        return (
         <div className="dash-modal-backdrop">
-          <div className="dash-modal animate-fade-in" style={{ maxWidth: '480px' }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '490px', borderLeft: isDraftStatus ? '4px solid #ef4444' : (isManagerRequest ? '4px solid #f59e0b' : undefined) }}>
             <div className="dash-modal-header">
-              <h3 className="dash-modal-title">Delete Consultation Campaign</h3>
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                {isDraftStatus && <AlertTriangle size={18} color="#ef4444" />}
+                {isManagerRequest && <AlertTriangle size={18} color="#f59e0b" />}
+                {isDraftStatus
+                  ? 'Permanently Delete Draft Campaign'
+                  : isManagerRequest
+                    ? (deletingCampaign.status === 'CLOSED' ? 'Request Completed Campaign Deletion' : 'Request Active Campaign Deletion')
+                    : 'Delete Consultation Campaign'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowDeleteCampaignModal(false)}
@@ -5749,37 +8548,340 @@ export default function DashboardPage() {
             </div>
 
             <form onSubmit={handleConfirmDeleteCampaign}>
-              <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-                You are archiving &amp; soft-deleting <strong>{deletingCampaign.title}</strong> ({deletingCampaign.campaign_code}). It will be recorded in the Deleted Campaign History log.
-              </p>
+              {isDraftStatus ? (
+                <div style={{
+                  padding: '0.85rem 1rem',
+                  borderRadius: '8px',
+                  background: 'rgba(239, 68, 68, 0.08)',
+                  border: '1px solid rgba(239, 68, 68, 0.25)',
+                  marginBottom: '1.25rem',
+                  fontSize: '0.86rem',
+                  color: 'var(--text-primary)',
+                  lineHeight: 1.5
+                }}>
+                  <strong>Warning:</strong> You are about to permanently delete draft campaign{' '}
+                  <strong>{deletingCampaign.title}</strong> ({deletingCampaign.campaign_code}). This draft will be permanently removed from the system and will <strong>not</strong> be stored in Deleted Campaign History. This action cannot be undone.
+                </div>
+              ) : isManagerRequest ? (
+                <>
+                  <div style={{
+                    padding: '0.85rem 1rem',
+                    borderRadius: '8px',
+                    background: 'rgba(245, 158, 11, 0.08)',
+                    border: '1px solid rgba(245, 158, 11, 0.28)',
+                    marginBottom: '1rem',
+                    fontSize: '0.86rem',
+                    color: 'var(--text-primary)',
+                    lineHeight: 1.5
+                  }}>
+                    Only an <strong>Administrator</strong> is able to delete {statusWord} campaigns. Do you want to send a deletion request for{' '}
+                    <strong>{deletingCampaign.title}</strong> (<span style={{ fontFamily: 'monospace' }}>{deletingCampaign.campaign_code}</span>) to your Administrator via email?
+                  </div>
 
-              <div style={{ marginBottom: '1.25rem' }}>
-                <label className="dash-label">Reason for Deletion *</label>
-                <input
-                  type="text"
-                  required
-                  className="dash-input"
-                  placeholder="e.g. Superseded by revised 2026 policy framework"
-                  value={deletionReason}
-                  onChange={e => setDeletionReason(e.target.value)}
-                />
+                  <div style={{ marginBottom: '1.25rem' }}>
+                    <label className="dash-label">Reason for Deletion (Optional)</label>
+                    <textarea
+                      rows={3}
+                      className="dash-textarea"
+                      placeholder={`Optional: state the reason for requesting deletion of this ${statusWord} campaign...`}
+                      value={deletionReason}
+                      onChange={e => setDeletionReason(e.target.value)}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
+                    You are archiving &amp; soft-deleting <strong>{deletingCampaign.title}</strong> ({deletingCampaign.campaign_code}). It will be moved to the Deleted Campaign History log.
+                  </p>
+
+                  <div style={{ marginBottom: '1.25rem' }}>
+                    <label className="dash-label">Reason for Deletion *</label>
+                    <input
+                      type="text"
+                      required
+                      className="dash-input"
+                      placeholder="e.g. Superseded by revised 2026 policy framework"
+                      value={deletionReason}
+                      onChange={e => setDeletionReason(e.target.value)}
+                    />
+                  </div>
+                </>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                <button
+                  type="button"
+                  className="dash-btn-secondary"
+                  disabled={sendingDeletionRequest}
+                  onClick={() => setShowDeleteCampaignModal(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="dash-btn-primary"
+                  disabled={sendingDeletionRequest}
+                  style={isDraftStatus ? { background: '#ef4444', borderColor: '#ef4444' } : undefined}
+                >
+                  {isDraftStatus
+                    ? 'Permanently Delete Draft'
+                    : isManagerRequest
+                      ? (sendingDeletionRequest ? 'Sending Request...' : 'Send Request to Admin')
+                      : 'Confirm Delete'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+        );
+      })()}
+
+      {/* ══════════════════════════════════════════════════════════════
+          MODAL 4b: BULK IMPORT DUPLICATE ENTRIES CHOICE PROMPT
+         ══════════════════════════════════════════════════════════════ */}
+      {bulkDupPrompt && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100001 }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '520px', borderLeft: '4px solid #f59e0b' }}>
+            <div className="dash-modal-header" style={{ marginBottom: '0.85rem', paddingBottom: '0.65rem' }}>
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.1rem' }}>
+                <AlertTriangle size={20} color="#f59e0b" /> Duplicate Entries Found
+              </h3>
+              <button
+                type="button"
+                onClick={() => setBulkDupPrompt(null)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{
+              padding: '0.85rem 1rem',
+              borderRadius: '8px',
+              background: 'rgba(245, 158, 11, 0.09)',
+              border: '1px solid rgba(245, 158, 11, 0.28)',
+              fontSize: '0.86rem',
+              color: 'var(--text-primary)',
+              lineHeight: 1.55,
+              marginBottom: '1rem',
+            }}>
+              <strong>{bulkDupPrompt.existingDupRows.length}</strong> record(s) in your upload already exist in the{' '}
+              {bulkDupPrompt.entity === 'managers' ? 'Campaign Managers' : 'Stakeholder'} directory
+              {bulkDupPrompt.newRows.length > 0 && (
+                <> alongside <strong>{bulkDupPrompt.newRows.length}</strong> new record(s)</>
+              )}
+              {bulkDupPrompt.batchDupCount > 0 && (
+                <> ({bulkDupPrompt.batchDupCount} repeated row(s) inside the file will be ignored)</>
+              )}.
+              <div style={{ marginTop: '0.45rem', color: 'var(--text-secondary)' }}>
+                Existing records are <strong>not overwritten automatically</strong>. Do you want to overwrite existing entries or only add new data while ignoring duplicates?
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+              <button
+                type="button"
+                className="dash-btn-primary"
+                disabled={bulkDupPrompt.newRows.length === 0 || importingCsv || importingManagerCsv}
+                onClick={() => {
+                  if (bulkDupPrompt.entity === 'managers') {
+                    executeManagerBulkImport(bulkDupPrompt.newRows, 'ignore_duplicates');
+                  } else {
+                    executeStakeholderBulkImport(bulkDupPrompt.newRows, 'ignore_duplicates');
+                  }
+                }}
+              >
+                {bulkDupPrompt.newRows.length > 0
+                  ? `Only Add ${bulkDupPrompt.newRows.length} New Record(s) (Ignore ${bulkDupPrompt.existingDupRows.length} Duplicates)`
+                  : 'No New Non-Duplicate Records to Add'}
+              </button>
+
+              <button
+                type="button"
+                className="dash-btn-secondary"
+                disabled={importingCsv || importingManagerCsv}
+                style={{ borderColor: '#f59e0b', color: '#b45309', fontWeight: 600 }}
+                onClick={() => {
+                  const combined = [...bulkDupPrompt.newRows, ...bulkDupPrompt.existingDupRows];
+                  if (bulkDupPrompt.entity === 'managers') {
+                    executeManagerBulkImport(combined, 'overwrite');
+                  } else {
+                    executeStakeholderBulkImport(combined, 'overwrite');
+                  }
+                }}
+              >
+                Overwrite {bulkDupPrompt.existingDupRows.length} Existing &amp; Add {bulkDupPrompt.newRows.length} New Record(s)
+              </button>
+
+              <button
+                type="button"
+                className="dash-btn-secondary"
+                disabled={importingCsv || importingManagerCsv}
+                onClick={() => setBulkDupPrompt(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════
+          MODAL 8c: MANAGE CAMPAIGN ACCESS & OWNERSHIP (ADMIN ONLY)
+         ══════════════════════════════════════════════════════════════ */}
+      {showPermModal && permCampaign && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100000 }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '540px' }}>
+            <div className="dash-modal-header">
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <ShieldCheck size={18} style={{ color: 'var(--brand-accent)' }} />
+                Manage Campaign Access &amp; Ownership
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowPermModal(false)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCampaignPermissions}>
+              <div style={{
+                padding: '0.75rem 0.9rem',
+                borderRadius: '8px',
+                background: 'var(--bg-secondary)',
+                border: '1px solid var(--border-color)',
+                marginBottom: '1rem',
+                fontSize: '0.84rem',
+              }}>
+                <div><strong>Campaign:</strong> {permCampaign.title} ({permCampaign.campaign_code})</div>
+                <div style={{ color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                  <strong>Current Owner:</strong> {permCampaign.creator_first_name} {permCampaign.creator_last_name}
+                </div>
+              </div>
+
+              {(permCampaign.status === 'OPEN' || permCampaign.status === 'DRAFT') && (
+                <div style={{
+                  padding: '0.85rem',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-color)',
+                  marginBottom: '1rem',
+                  background: 'var(--bg-card)',
+                }}>
+                  <label className="dash-label">Primary Owner (Reassign Consultation)</label>
+                  <select
+                    className="dash-select"
+                    value={accessOwnerId}
+                    onChange={e => setAccessOwnerId(e.target.value)}
+                  >
+                    {activeOrgManagers.map(m => (
+                      <option key={m.id} value={m.id}>
+                        {m.full_name} {Number(m.id) === permCampaign.created_by ? '(Current Owner)' : `— ${m.department || 'General'}`}
+                      </option>
+                    ))}
+                  </select>
+
+                  {accessOwnerId && parseInt(accessOwnerId, 10) !== permCampaign.created_by && (
+                    <div style={{ marginTop: '0.75rem' }}>
+                      <label className="dash-label">Handover Reason / Note (Optional)</label>
+                      <input
+                        type="text"
+                        className="dash-input"
+                        placeholder="e.g. Handover to another department lead"
+                        value={accessReason}
+                        onChange={e => setAccessReason(e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div style={{ marginBottom: '0.5rem' }}>
+                <label className="dash-label" style={{ marginBottom: '0.25rem' }}>
+                  Peer Edit Permissions (Authorised Co-Editors)
+                </label>
+                <div style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', lineHeight: 1.45, marginBottom: '0.6rem' }}>
+                  Checked Campaign Managers can edit, assign cohorts, launch, close, or manage responses alongside the owner. Unchecked managers have read-only visibility.
+                </div>
+              </div>
+
+              <div style={{
+                maxHeight: '210px',
+                overflowY: 'auto',
+                border: '1px solid var(--border-color)',
+                borderRadius: '8px',
+                padding: '0.5rem',
+                marginBottom: '1.25rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.35rem',
+              }}>
+                {(() => {
+                  const effectiveOwnerId = accessOwnerId ? parseInt(accessOwnerId, 10) : permCampaign.created_by;
+                  const peers = activeOrgManagers.filter(m => Number(m.id) !== effectiveOwnerId);
+                  if (peers.length === 0) {
+                    return (
+                      <div style={{ padding: '1rem', textAlign: 'center', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                        No other active Campaign Managers exist in this organisation.
+                      </div>
+                    );
+                  }
+                  return peers.map(m => {
+                    const checked = permManagerIds.includes(Number(m.id));
+                    return (
+                      <label
+                        key={m.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '0.65rem',
+                          padding: '0.5rem 0.65rem',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          background: checked ? 'rgba(234, 88, 12, 0.08)' : 'transparent',
+                          border: checked ? '1px solid rgba(234, 88, 12, 0.3)' : '1px solid transparent',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleTogglePermManager(m.id)}
+                        />
+                        <div style={{ flex: 1 }}>
+                          <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>{m.full_name}</div>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                            {m.email} &bull; {m.department || 'General'} ({m.designation || 'Campaign Manager'})
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  });
+                })()}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
                 <button
                   type="button"
                   className="dash-btn-secondary"
-                  onClick={() => setShowDeleteCampaignModal(false)}
+                  onClick={() => setShowPermModal(false)}
                 >
                   Cancel
                 </button>
-                <button type="submit" className="dash-btn-primary">
-                  Confirm Delete
+                <button
+                  type="submit"
+                  className="dash-btn-primary"
+                  disabled={savingPerms}
+                >
+                  {savingPerms ? 'Saving...' : 'Save Access Settings'}
                 </button>
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ══════════════════════════════════════════════════════════════
@@ -5787,19 +8889,20 @@ export default function DashboardPage() {
          ══════════════════════════════════════════════════════════════ */}
       {showRevertModal && revertingCampaign && createPortal(
         <div className="dash-modal-backdrop" style={{ zIndex: 100000 }}>
-          <div className="dash-modal animate-fade-in" style={{ maxWidth: '540px' }}>
-            <div className="dash-modal-header" style={{ marginBottom: '1rem', paddingBottom: '0.65rem' }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '480px' }}>
+            <div className="dash-modal-header" style={{ marginBottom: '0.9rem', paddingBottom: '0.65rem' }}>
               <div>
-                <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.1rem' }}>
+                <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.08rem' }}>
                   <RotateCcw size={18} style={{ color: 'var(--brand-accent)' }} />
-                  {revertingCampaign.status === 'CLOSED' ? 'Restart Consultation (Revert to Draft)' : 'Revert Consultation to Draft'}
+                  {revertingCampaign.status === 'CLOSED' ? 'Restart Consultation' : 'Revert Consultation to Draft'}
                 </h3>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  Campaign: <strong>{revertingCampaign.title}</strong> ({revertingCampaign.campaign_code})
+                  {revertingCampaign.title} ({revertingCampaign.campaign_code})
                 </span>
               </div>
               <button
                 type="button"
+                disabled={Boolean(revertingMode)}
                 onClick={() => {
                   setShowRevertModal(false);
                   setRevertingCampaign(null);
@@ -5811,103 +8914,45 @@ export default function DashboardPage() {
             </div>
 
             <div>
-              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', lineHeight: '1.5', margin: '0 0 1rem' }}>
-                {revertingCampaign.status === 'CLOSED' ? (
-                  <>You are restarting this completed consultation by reverting it back to <strong>DRAFT</strong> status so you can adjust dates, modify questions, or collect more stakeholder participation. How would you like to handle historical feedback data?</>
-                ) : (
-                  <>As an Administrator, you are reverting this consultation back to <strong>DRAFT</strong> status. How would you like to handle historical feedback data?</>
-                )}
-              </p>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.25rem' }}>
-                {/* Option 1: New Fresh Feedbacks */}
-                <div
-                  style={{
-                    background: 'var(--bg-secondary)',
-                    border: '1px solid var(--border-color)',
-                    borderRadius: '9px',
-                    padding: '0.95rem 1.1rem',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.45rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
-                      <Sparkles size={16} style={{ color: 'var(--brand-accent)' }} />
-                      <span>Use for New Fresh Feedbacks</span>
-                    </div>
-                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(234, 88, 12, 0.1)', color: 'var(--brand-accent)', fontWeight: 600 }}>
-                      Clean Slate
-                    </span>
-                  </div>
-                  <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0, lineHeight: '1.45' }}>
-                    Deletes historical responses and comments for this consultation. Assigned participants are reset to PENDING so fresh responses can be submitted, and questions can be freely modified.
-                  </p>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.35rem' }}>
-                    <button
-                      type="button"
-                      className="dash-btn-primary dash-btn-sm"
-                      disabled={revertingLoading}
-                      onClick={() => handleConfirmRevertToDraft(true)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
-                    >
-                      <Sparkles size={13} />
-                      {revertingLoading ? 'Reverting...' : 'Revert & Clear Historical Data'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Option 2: Keep Historical Data */}
-                <div
-                  style={{
-                    background: 'var(--bg-secondary)',
-                    border: '1px solid var(--border-color)',
-                    borderRadius: '9px',
-                    padding: '0.95rem 1.1rem',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.45rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
-                      <Archive size={16} style={{ color: '#2563eb' }} />
-                      <span>Keep Historical Data</span>
-                    </div>
-                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(37, 99, 235, 0.1)', color: '#2563eb', fontWeight: 600 }}>
-                      Preserve Records
-                    </span>
-                  </div>
-                  <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0, lineHeight: '1.45' }}>
-                    Retains all previously submitted stakeholder answers and participant statuses in the database.
-                  </p>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.35rem' }}>
-                    <button
-                      type="button"
-                      className="dash-btn-secondary dash-btn-sm"
-                      disabled={revertingLoading}
-                      onClick={() => handleConfirmRevertToDraft(false)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
-                    >
-                      <Archive size={13} />
-                      {revertingLoading ? 'Reverting...' : 'Revert & Keep Historical Data'}
-                    </button>
-                  </div>
-                </div>
+              <div
+                style={{
+                  background: 'rgba(194, 65, 12, 0.08)',
+                  border: '1px solid rgba(194, 65, 12, 0.25)',
+                  borderRadius: '8px',
+                  padding: '0.95rem 1.05rem',
+                  marginBottom: '1.2rem',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '0.7rem',
+                }}
+              >
+                <AlertTriangle size={18} style={{ color: 'var(--brand-accent)', flexShrink: 0, marginTop: '2px' }} />
+                <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', lineHeight: '1.5', margin: 0 }}>
+                  Analysis has not been run for this consultation yet. Continuing will discard all currently collected responses, and you will not be able to run analysis on these feedbacks in the future because they will not be saved in the system.
+                </p>
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
                 <button
                   type="button"
                   className="dash-btn-secondary"
-                  disabled={revertingLoading}
+                  disabled={Boolean(revertingMode)}
                   onClick={() => {
                     setShowRevertModal(false);
                     setRevertingCampaign(null);
                   }}
                 >
                   Cancel
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn-primary"
+                  disabled={Boolean(revertingMode)}
+                  onClick={() => handleConfirmRevertToDraft(true)}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
+                >
+                  <RotateCcw size={14} />
+                  {revertingMode ? 'Reverting...' : 'Discard Responses & Revert'}
                 </button>
               </div>
             </div>
@@ -6061,22 +9106,51 @@ export default function DashboardPage() {
                     (resp.designation || '').toLowerCase().includes(searchLower)
                   );
 
+                  const totalResponses = responsesData.pagination?.total ?? responsesData.responses.length;
+                  const totalPages = responsesData.pagination?.totalPages || 1;
+                  const limitPerPage = responsesData.pagination?.limit || responsesPageSize;
+                  const startIdx = totalResponses === 0 ? 0 : (responsesPage - 1) * limitPerPage + 1;
+                  const endIdx = Math.min(responsesPage * limitPerPage, totalResponses);
+
+                  const canModifyResponses =
+                    isAdmin ||
+                    Boolean(responsesData?.campaign?.canEdit) ||
+                    responsesData?.campaign?.createdBy === user?.id ||
+                    responsesData?.campaign?.created_by === user?.id;
+
+                  // Build compact list of numbered page buttons with ellipses when needed
+                  const pageItems = [];
+                  if (totalPages <= 7) {
+                    for (let p = 1; p <= totalPages; p += 1) pageItems.push(p);
+                  } else {
+                    const wanted = new Set([1, totalPages, responsesPage - 1, responsesPage, responsesPage + 1]);
+                    const sorted = Array.from(wanted).filter(p => p >= 1 && p <= totalPages).sort((a, b) => a - b);
+                    sorted.forEach((p, idx) => {
+                      if (idx > 0 && p - sorted[idx - 1] > 1) pageItems.push(`ellipsis-${idx}`);
+                      pageItems.push(p);
+                    });
+                  }
+
                   return (
                     <>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem', flexShrink: 0 }}>
-                        <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                           <LayoutDashboard size={15} style={{ color: 'var(--brand-accent)' }} />
-                          <span>Showing <strong>{filtered.length}</strong> stakeholder response{filtered.length !== 1 ? 's' : ''}</span>
+                          <span>
+                            Showing <strong>{startIdx}&ndash;{endIdx}</strong> of <strong>{totalResponses}</strong> response{totalResponses !== 1 ? 's' : ''}
+                            {totalPages > 1 && ` (Page ${responsesPage} of ${totalPages})`}
+                            {responsesSearchText.trim() && ` • ${filtered.length} matching on this page`}
+                          </span>
                         </div>
 
-                        {/* Search filter & Delete All */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                          <div style={{ position: 'relative', minWidth: '240px' }}>
+                        {/* Search filter, Per-page & Delete All */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                          <div style={{ position: 'relative', minWidth: '220px' }}>
                             <Search size={14} style={{ position: 'absolute', left: '0.65rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
                             <input
                               type="text"
                               className="dash-input"
-                              placeholder="Filter by question, stakeholder, or comment..."
+                              placeholder="Filter on this page..."
                               value={responsesSearchText}
                               onChange={e => setResponsesSearchText(e.target.value)}
                               style={{ paddingLeft: '2rem', height: '34px', fontSize: '0.8rem' }}
@@ -6092,7 +9166,26 @@ export default function DashboardPage() {
                             )}
                           </div>
 
-                          {(isAdmin || isManager) && responsesData?.responses?.length > 0 && (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                            <span>Rows:</span>
+                            <select
+                              className="dash-select"
+                              value={responsesPageSize}
+                              onChange={e => {
+                                const nextSize = Number(e.target.value) || 15;
+                                setResponsesPageSize(nextSize);
+                                openResponsesView(responsesData.campaign.id, 1, nextSize);
+                              }}
+                              style={{ height: '34px', padding: '0 0.5rem', fontSize: '0.8rem', minWidth: '68px' }}
+                            >
+                              <option value={10}>10</option>
+                              <option value={15}>15</option>
+                              <option value={25}>25</option>
+                              <option value={50}>50</option>
+                            </select>
+                          </div>
+
+                          {canModifyResponses && responsesData?.responses?.length > 0 && (
                             <button
                               type="button"
                               className="dash-btn-secondary dash-btn-sm"
@@ -6131,7 +9224,9 @@ export default function DashboardPage() {
                                   <th style={{ width: '16%' }}>Department &amp; Role</th>
                                   <th>Stakeholder Response</th>
                                   <th style={{ width: '12%' }}>Submitted</th>
-                                  <th style={{ width: '8%', textAlign: 'center' }}>Action</th>
+                                  {canModifyResponses && (
+                                    <th style={{ width: '8%', textAlign: 'center' }}>Action</th>
+                                  )}
                                 </tr>
                               </thead>
                               <tbody>
@@ -6150,8 +9245,8 @@ export default function DashboardPage() {
                                     <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
                                       {new Date(resp.createdAt).toLocaleDateString()}
                                     </td>
-                                    <td style={{ textAlign: 'center' }}>
-                                      {(isAdmin || isManager) && (
+                                    {canModifyResponses && (
+                                      <td style={{ textAlign: 'center' }}>
                                         <button
                                           type="button"
                                           className="dash-btn-secondary dash-btn-sm"
@@ -6168,8 +9263,8 @@ export default function DashboardPage() {
                                         >
                                           <Trash2 size={13} />
                                         </button>
-                                      )}
-                                    </td>
+                                      </td>
+                                    )}
                                   </tr>
                                 ))}
                               </tbody>
@@ -6177,27 +9272,51 @@ export default function DashboardPage() {
                           </div>
                         )}
 
-                        {responsesData.pagination.totalPages > 1 && (
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
-                            <button
-                              type="button"
-                              className="dash-btn-secondary dash-btn-sm"
-                              disabled={responsesPage <= 1}
-                              onClick={() => openResponsesView(responsesData.campaign.id, responsesPage - 1)}
-                            >
-                              Previous
-                            </button>
-                            <span style={{ display: 'flex', alignItems: 'center', padding: '0 0.5rem', fontSize: '0.84rem' }}>
-                              Page {responsesPage} of {responsesData.pagination.totalPages}
+                        {totalResponses > 0 && (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginTop: '1rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-color)' }}>
+                            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                              Page {responsesPage} of {totalPages} ({totalResponses} total)
                             </span>
-                            <button
-                              type="button"
-                              className="dash-btn-secondary dash-btn-sm"
-                              disabled={responsesPage >= responsesData.pagination.totalPages}
-                              onClick={() => openResponsesView(responsesData.campaign.id, responsesPage + 1)}
-                            >
-                              Next
-                            </button>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="dash-btn-secondary dash-btn-sm"
+                                disabled={responsesPage <= 1}
+                                onClick={() => openResponsesView(responsesData.campaign.id, responsesPage - 1, limitPerPage)}
+                              >
+                                Previous
+                              </button>
+                              {pageItems.map(item =>
+                                typeof item === 'string' ? (
+                                  <span key={item} style={{ padding: '0 0.35rem', color: 'var(--text-muted)', fontSize: '0.82rem' }}>
+                                    ...
+                                  </span>
+                                ) : (
+                                  <button
+                                    key={item}
+                                    type="button"
+                                    className={item === responsesPage ? 'dash-btn-primary dash-btn-sm' : 'dash-btn-secondary dash-btn-sm'}
+                                    onClick={() => {
+                                      if (item !== responsesPage) {
+                                        openResponsesView(responsesData.campaign.id, item, limitPerPage);
+                                      }
+                                    }}
+                                    style={{ minWidth: '34px', justifyContent: 'center' }}
+                                    title={`Go to Page ${item}`}
+                                  >
+                                    {item}
+                                  </button>
+                                )
+                              )}
+                              <button
+                                type="button"
+                                className="dash-btn-secondary dash-btn-sm"
+                                disabled={responsesPage >= totalPages}
+                                onClick={() => openResponsesView(responsesData.campaign.id, responsesPage + 1, limitPerPage)}
+                              >
+                                Next
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -6343,8 +9462,44 @@ export default function DashboardPage() {
               <button
                 type="button"
                 className="dash-btn-primary"
-                onClick={() => {
+                disabled={savingCampaign}
+                onClick={async () => {
                   const nav = pendingNav;
+                  const payload = wizardApiRef.current?.getDraftPayload?.();
+                  if (payload && !payload.title?.trim()) {
+                    setShowNavWarningModal(false);
+                    setPendingNav(null);
+                    wizardApiRef.current?.focusTitleForDraft?.();
+                    showToast('Please enter a Campaign Title before saving as Draft.', 'error');
+                    return;
+                  }
+                  if (payload) {
+                    setSavingCampaign(true);
+                    try {
+                      if (editingCampaign) {
+                        await api.put(`/campaigns/${editingCampaign.id}`, { ...payload, status: 'DRAFT' });
+                        showToast('Campaign draft updated successfully.');
+                      } else {
+                        await api.post('/campaigns', { ...payload, status: 'DRAFT', publishNow: false });
+                        showToast('Campaign saved as Draft.');
+                      }
+                      try {
+                        localStorage.removeItem('potentpolicy_wizard_draft_new');
+                        if (editingCampaign?.id) {
+                          localStorage.removeItem(`potentpolicy_wizard_draft_edit_${editingCampaign.id}`);
+                        }
+                        localStorage.removeItem('potentpolicy_campaign_wizard_draft_v1');
+                      } catch {}
+                      setLocalDraftInfo(null);
+                      refreshAllData(true);
+                    } catch (err) {
+                      setSavingCampaign(false);
+                      showToast(err.message || 'Failed to save draft.', 'error');
+                      return;
+                    } finally {
+                      setSavingCampaign(false);
+                    }
+                  }
                   setShowNavWarningModal(false);
                   setPendingNav(null);
                   if (nav?.action === 'logout') {
@@ -6357,15 +9512,20 @@ export default function DashboardPage() {
                 }}
                 style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem' }}
               >
-                <CheckCircle2 size={16} /> Save Draft &amp; Leave
+                <CheckCircle2 size={16} /> {savingCampaign ? 'Saving Draft...' : 'Save Draft & Leave'}
               </button>
               <button
                 type="button"
                 className="dash-btn-secondary"
                 onClick={() => {
                   try {
+                    localStorage.removeItem('potentpolicy_wizard_draft_new');
+                    if (editingCampaign?.id) {
+                      localStorage.removeItem(`potentpolicy_wizard_draft_edit_${editingCampaign.id}`);
+                    }
                     localStorage.removeItem('potentpolicy_campaign_wizard_draft_v1');
                   } catch {}
+                  setLocalDraftInfo(null);
                   const nav = pendingNav;
                   setShowNavWarningModal(false);
                   setPendingNav(null);
@@ -6393,6 +9553,962 @@ export default function DashboardPage() {
                 Keep Editing Questionnaire
               </button>
             </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════
+          MODAL 11: UNSAVED PROFILE EDIT NAVIGATION GUARD MODAL
+         ══════════════════════════════════════════════════════════════ */}
+      {profileNavWarning && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100000 }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '460px', borderLeft: '4px solid #f97316' }}>
+            <div className="dash-modal-header" style={{ marginBottom: '0.85rem', paddingBottom: '0.65rem' }}>
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.1rem' }}>
+                <AlertTriangle size={19} color="#f97316" /> Unsaved Profile Changes
+              </h3>
+              <button
+                type="button"
+                onClick={() => setProfileNavWarning(null)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+                aria-label="Close"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', lineHeight: '1.5', margin: '0 0 1.25rem' }}>
+              You have unsaved changes in your{' '}
+              <strong>
+                {profileNavWarning.type === 'org' ? 'Organisation Profile' : 'Personal Profile'}
+              </strong>
+              . Do you want to discard your changes or continue editing?
+            </p>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="dash-btn-secondary"
+                onClick={() => setProfileNavWarning(null)}
+              >
+                Continue
+              </button>
+              <button
+                type="button"
+                className="dash-btn-danger"
+                onClick={() => {
+                  const nav = profileNavWarning;
+                  if (nav.type === 'org') {
+                    resetOrgEditState();
+                  } else {
+                    resetPersonalEditState();
+                  }
+                  setProfileNavWarning(null);
+                  if (nav.action === 'logout') {
+                    logout();
+                  } else if (nav.view) {
+                    setFilterByManagerId(null);
+                    setEditingCampaign(null);
+                    setActiveView(nav.view);
+                  }
+                }}
+              >
+                Discard Changes
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════
+          MODAL 9: ADMIN EMAIL CHANGE OTP VERIFICATION MODAL
+         ══════════════════════════════════════════════════════════════ */}
+      {showEmailOtpModal && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100001 }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '460px' }}>
+            <div className="dash-modal-header" style={{ marginBottom: '0.85rem', paddingBottom: '0.65rem' }}>
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.1rem' }}>
+                <ShieldCheck size={20} color="var(--brand-accent)" /> Verify New Official Email
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowEmailOtpModal(false);
+                  setEmailOtpCode('');
+                  setEmailOtpError('');
+                }}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', lineHeight: 1.5, marginBottom: '1rem' }}>
+              We sent a 6-digit verification code to <strong>{pendingNewEmail}</strong>. Check your PotentMail inbox and enter the OTP below to confirm your new Administrator email.
+            </p>
+
+            {emailOtpError && (
+              <div style={{
+                padding: '0.65rem 0.85rem',
+                borderRadius: '8px',
+                background: 'rgba(239, 68, 68, 0.1)',
+                border: '1px solid rgba(239, 68, 68, 0.25)',
+                color: '#ef4444',
+                fontSize: '0.82rem',
+                marginBottom: '0.9rem',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.45rem'
+              }}>
+                <AlertCircle size={15} />
+                <span>{emailOtpError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleVerifyEmailChangeOtp}>
+              <div style={{ marginBottom: '1rem' }}>
+                <label className="dash-label">6-Digit Verification OTP *</label>
+                <input
+                  type="text"
+                  maxLength={6}
+                  required
+                  autoFocus
+                  className="dash-input"
+                  placeholder="Enter 6-digit OTP"
+                  value={emailOtpCode}
+                  onChange={e => {
+                    setEmailOtpCode(e.target.value.replace(/\D/g, ''));
+                    if (emailOtpError) setEmailOtpError('');
+                  }}
+                  style={{ fontFamily: 'monospace', fontSize: '1.15rem', letterSpacing: '0.25em', fontWeight: 700, textAlign: 'center' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', fontSize: '0.8rem' }}>
+                <button
+                  type="button"
+                  disabled={emailOtpCooldown > 0}
+                  onClick={handleResendEmailChangeOtp}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: emailOtpCooldown > 0 ? 'var(--text-muted)' : 'var(--brand-accent)',
+                    cursor: emailOtpCooldown > 0 ? 'not-allowed' : 'pointer',
+                    fontWeight: 600,
+                    padding: 0,
+                    textDecoration: emailOtpCooldown > 0 ? 'none' : 'underline'
+                  }}
+                >
+                  {emailOtpCooldown > 0 ? `Resend OTP in ${emailOtpCooldown}s` : 'Resend OTP'}
+                </button>
+                <span style={{ color: 'var(--text-muted)' }}>Expires in 10 minutes</span>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                <button
+                  type="button"
+                  className="dash-btn-secondary"
+                  onClick={() => {
+                    setShowEmailOtpModal(false);
+                    setEmailOtpCode('');
+                    setEmailOtpError('');
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="dash-btn-primary"
+                  disabled={verifyingEmailOtp || emailOtpCode.length !== 6}
+                >
+                  {verifyingEmailOtp ? 'Verifying...' : 'Verify OTP & Update Email'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+      {/* ══════════════════════════════════════════════════════════════
+          MODAL 10: BULK DELETE / DELETE ALL CONFIRMATION MODAL
+         ══════════════════════════════════════════════════════════════ */}
+      {bulkDeleteConfirm && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100002 }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '470px', borderTop: '4px solid #ef4444' }}>
+            <div className="dash-modal-header" style={{ marginBottom: '0.85rem', paddingBottom: '0.65rem' }}>
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.1rem', color: '#ef4444' }}>
+                <AlertTriangle size={20} />
+                {bulkDeleteConfirm.mode === 'all'
+                  ? bulkDeleteConfirm.step === 'delete'
+                    ? `Delete All ${bulkDeleteConfirm.entity === 'stakeholders' ? 'Stakeholders' : 'Campaign Managers'}`
+                    : `Deactivate All ${bulkDeleteConfirm.entity === 'stakeholders' ? 'Stakeholders' : 'Campaign Managers'}`
+                  : `Delete Selected ${bulkDeleteConfirm.entity === 'stakeholders' ? 'Stakeholders' : 'Campaign Managers'}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => !bulkDeleting && setBulkDeleteConfirm(null)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {bulkDeleteConfirm.mode === 'all' && bulkDeleteConfirm.step !== 'delete' ? (
+              <div>
+                <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', lineHeight: 1.55, marginBottom: '0.9rem' }}>
+                  Deactivate all{' '}
+                  <strong>{bulkDeleteConfirm.count}</strong>{' '}
+                  {bulkDeleteConfirm.entity === 'stakeholders' ? 'stakeholder(s)' : 'Campaign Manager(s)'} before proceeding with full deletion?
+                </p>
+                <div
+                  style={{
+                    fontSize: '0.79rem',
+                    padding: '0.65rem 0.85rem',
+                    borderRadius: '8px',
+                    background: 'rgba(245, 158, 11, 0.08)',
+                    border: '1px solid rgba(245, 158, 11, 0.3)',
+                    color: '#92400e',
+                    marginBottom: '1.25rem',
+                    lineHeight: 1.45,
+                  }}
+                >
+                  Warning: Active{' '}
+                  {bulkDeleteConfirm.entity === 'stakeholders' ? 'stakeholders' : 'campaign managers'} will be deactivated first so no active account is removed abruptly. Existing consultation and campaign records remain preserved.
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={bulkDeleting}
+                    onClick={() => setBulkDeleteConfirm(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={bulkDeleting}
+                    onClick={handleDeactivateAllBeforeDelete}
+                    style={{ background: '#d97706', borderColor: '#d97706' }}
+                  >
+                    {bulkDeleting ? (
+                      <>
+                        <RotateCw size={14} className="spin" /> Deactivating...
+                      </>
+                    ) : (
+                      <>
+                        <Power size={14} /> Deactivate All
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : bulkDeleteConfirm.mode === 'all' && bulkDeleteConfirm.step === 'delete' ? (
+              <div>
+                {bulkDeleteConfirm.deactivateSuccessMsg && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.5rem',
+                      padding: '0.7rem 0.85rem',
+                      borderRadius: '8px',
+                      background: 'rgba(22, 163, 74, 0.08)',
+                      border: '1px solid rgba(22, 163, 74, 0.25)',
+                      color: '#15803d',
+                      fontSize: '0.84rem',
+                      fontWeight: 600,
+                      marginBottom: '0.95rem',
+                    }}
+                  >
+                    <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+                    <span>{bulkDeleteConfirm.deactivateSuccessMsg}</span>
+                  </div>
+                )}
+                <p style={{ fontSize: '0.9rem', color: 'var(--text-primary)', fontWeight: 600, lineHeight: 1.5, marginBottom: '1.25rem' }}>
+                  Are you sure you want to delete entire{' '}
+                  {bulkDeleteConfirm.entity === 'stakeholders' ? 'stakeholder' : 'campaign manager'} data?
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={bulkDeleting}
+                    onClick={() => setBulkDeleteConfirm(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={bulkDeleting}
+                    onClick={handleConfirmBulkDelete}
+                    style={{ background: '#ef4444', borderColor: '#ef4444' }}
+                  >
+                    {bulkDeleting ? (
+                      <>
+                        <RotateCw size={14} className="spin" /> Deleting...
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 size={14} /> Delete All
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', lineHeight: 1.55, marginBottom: '1rem' }}>
+                  Are you sure you want to remove{' '}
+                  <strong>{bulkDeleteConfirm.count}</strong>{' '}
+                  {bulkDeleteConfirm.entity === 'stakeholders' ? 'stakeholder(s)' : 'Campaign Manager(s) / pending invitation(s)'} from the system?
+                </p>
+                <div style={{
+                  fontSize: '0.79rem',
+                  padding: '0.65rem 0.85rem',
+                  borderRadius: '8px',
+                  background: 'var(--bg-secondary)',
+                  border: '1px solid var(--border-color)',
+                  color: 'var(--text-muted)',
+                  marginBottom: '1.25rem',
+                  lineHeight: 1.45
+                }}>
+                  Records with zero consultation history will be permanently deleted. Any user with past consultation participation or campaigns will be safely deactivated to protect audit integrity.
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={bulkDeleting}
+                    onClick={() => setBulkDeleteConfirm(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={bulkDeleting}
+                    onClick={handleConfirmBulkDelete}
+                    style={{ background: '#ef4444', borderColor: '#ef4444' }}
+                  >
+                    {bulkDeleting ? (
+                      <>
+                        <RotateCw size={14} className="spin" /> Removing...
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 size={14} /> Confirm Removal ({bulkDeleteConfirm.count})
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════
+          CHANGE PASSWORD MODAL (ADMIN & CAMPAIGN MANAGER)
+         ══════════════════════════════════════════════════════════════ */}
+      {showChangePwdModal && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100003 }}>
+          <div className="dash-modal animate-fade-in" style={{ maxWidth: '420px' }}>
+            <div className="dash-modal-header" style={{ marginBottom: '1rem', paddingBottom: '0.65rem' }}>
+              <h3 className="dash-modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '1.05rem' }}>
+                <Lock size={17} style={{ color: 'var(--brand-accent)' }} />
+                Change Password
+              </h3>
+              <button
+                type="button"
+                onClick={() => !changingPwd && setShowChangePwdModal(false)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {changePwdSuccess ? (
+              <div>
+                <div
+                  style={{
+                    padding: '0.9rem',
+                    borderRadius: '8px',
+                    background: 'rgba(22, 163, 74, 0.08)',
+                    border: '1px solid rgba(22, 163, 74, 0.3)',
+                    color: '#15803d',
+                    fontSize: '0.88rem',
+                    fontWeight: 600,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.5rem',
+                    marginBottom: '1.15rem',
+                  }}
+                >
+                  <CheckCircle2 size={18} />
+                  <span>{changePwdSuccess}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    onClick={() => setShowChangePwdModal(false)}
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitChangePassword}>
+                {changePwdError && (
+                  <div
+                    style={{
+                      marginBottom: '0.85rem',
+                      padding: '0.6rem 0.75rem',
+                      borderRadius: '8px',
+                      background: 'rgba(239, 68, 68, 0.08)',
+                      border: '1px solid rgba(239, 68, 68, 0.3)',
+                      color: '#b91c1c',
+                      fontSize: '0.82rem',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {changePwdError}
+                  </div>
+                )}
+                <div style={{ marginBottom: '0.85rem' }}>
+                  <label className="dash-label">New Password *</label>
+                  <div style={{ position: 'relative' }}>
+                    <input
+                      type={showChangeNewPwd ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      className="dash-input"
+                      placeholder="Minimum 8 chars (A-Z, 0-9, !@#$%^&*)"
+                      value={changePwdForm.newPassword}
+                      onChange={e => setChangePwdForm(p => ({ ...p, newPassword: e.target.value }))}
+                      style={{ paddingRight: '2.4rem' }}
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={showChangeNewPwd ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowChangeNewPwd(v => !v)}
+                      style={{
+                        position: 'absolute',
+                        right: '0.6rem',
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                      }}
+                    >
+                      {showChangeNewPwd ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                </div>
+                <div style={{ marginBottom: '1.15rem' }}>
+                  <label className="dash-label">Confirm Password *</label>
+                  <div style={{ position: 'relative' }}>
+                    <input
+                      type={showChangeConfirmPwd ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      className="dash-input"
+                      placeholder="Re-enter new password"
+                      value={changePwdForm.confirmPassword}
+                      onChange={e => setChangePwdForm(p => ({ ...p, confirmPassword: e.target.value }))}
+                      style={{ paddingRight: '2.4rem' }}
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={showChangeConfirmPwd ? 'Hide confirm password' : 'Show confirm password'}
+                      onClick={() => setShowChangeConfirmPwd(v => !v)}
+                      style={{
+                        position: 'absolute',
+                        right: '0.6rem',
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                      }}
+                    >
+                      {showChangeConfirmPwd ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={changingPwd}
+                    onClick={() => setShowChangePwdModal(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="dash-btn-primary" disabled={changingPwd}>
+                    {changingPwd ? 'Saving...' : 'Confirm'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════
+          DELETE ACCOUNT MODAL (ADMIN 3 OPTIONS & CAMPAIGN MANAGER 1-CLICK)
+         ══════════════════════════════════════════════════════════════ */}
+      {showDeleteAccountModal && createPortal(
+        <div className="dash-modal-backdrop" style={{ zIndex: 100004 }}>
+          <div
+            className="dash-modal animate-fade-in"
+            style={{
+              maxWidth: '480px',
+              fontFamily: "'Inter', sans-serif",
+              borderTop: transferSuccessState ? '4px solid #16a34a' : '4px solid #dc2626',
+            }}
+          >
+            <div className="dash-modal-header" style={{ marginBottom: '0.9rem', paddingBottom: '0.65rem' }}>
+              <h3
+                className="dash-modal-title"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.45rem',
+                  fontSize: '1.05rem',
+                  color: transferSuccessState ? '#15803d' : '#dc2626',
+                }}
+              >
+                {transferSuccessState ? <CheckCircle2 size={18} /> : <Trash2 size={17} />}
+                {transferSuccessState ? 'Ownership Transferred' : 'Delete Account'}
+              </h3>
+              {logoutCountdown === null && (
+                <button
+                  type="button"
+                  onClick={closeDeleteAccountModal}
+                  style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer' }}
+                >
+                  <X size={18} />
+                </button>
+              )}
+            </div>
+
+            {deleteAccountError && (
+              <div
+                style={{
+                  marginBottom: '0.85rem',
+                  padding: '0.65rem 0.8rem',
+                  borderRadius: '8px',
+                  background: 'rgba(239, 68, 68, 0.08)',
+                  border: '1px solid rgba(239, 68, 68, 0.3)',
+                  color: '#b91c1c',
+                  fontSize: '0.82rem',
+                  fontWeight: 600,
+                }}
+              >
+                {deleteAccountError}
+              </div>
+            )}
+
+            {!isAdmin ? (
+              /* Campaign Manager: clean 1-click delete */
+              <div>
+                <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.25rem', lineHeight: 1.5 }}>
+                  We&apos;re sorry to see you go 😔 Delete your Campaign Manager account? Your administrator will be notified by email and all organisation data will remain intact.
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={deleteAccountLoading}
+                    onClick={closeDeleteAccountModal}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={deleteAccountLoading}
+                    onClick={handleDeleteManagerAccount}
+                    style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                  >
+                    {deleteAccountLoading ? 'Deleting...' : 'Delete Account'}
+                  </button>
+                </div>
+              </div>
+            ) : transferSuccessState ? (
+              /* Admin Transfer Confirmation + 5s Logout Countdown */
+              <div>
+                <div
+                  style={{
+                    padding: '0.85rem',
+                    borderRadius: '8px',
+                    background: 'rgba(22, 163, 74, 0.08)',
+                    border: '1px solid rgba(22, 163, 74, 0.25)',
+                    color: '#15803d',
+                    fontSize: '0.9rem',
+                    fontWeight: 700,
+                    marginBottom: '0.85rem',
+                  }}
+                >
+                  {transferSuccessState.message}
+                </div>
+                <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginBottom: '0.9rem', lineHeight: 1.45 }}>
+                  Confirmation emails sent to both accounts and recorded in Recent Activity.
+                </p>
+                <div
+                  style={{
+                    padding: '0.75rem 0.9rem',
+                    borderRadius: '8px',
+                    background: 'var(--bg-secondary)',
+                    border: '1px solid var(--border-color)',
+                    fontSize: '0.86rem',
+                    fontWeight: 600,
+                    color: 'var(--text-primary)',
+                    textAlign: 'center',
+                  }}
+                >
+                  You are about to logout in {logoutCountdown} second{logoutCountdown === 1 ? '' : 's'}...
+                </div>
+              </div>
+            ) : deleteAccountMode === null ? (
+              /* Admin Option Chooser (3 clean options) */
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginBottom: '0.2rem', lineHeight: 1.45 }}>
+                  We&apos;re sorry to see you leave PotentPolicy 😔 Choose how you&apos;d like to proceed:
+                </p>
+                <button
+                  type="button"
+                  className="dash-delete-option-btn"
+                  onClick={() => {
+                    setDeleteAccountError('');
+                    setDeleteAccountMode('transfer_manager');
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                      Transfer ownership to Campaign Manager
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
+                      Make a manager Administrator, preserve all data, and delete your account.
+                    </div>
+                  </div>
+                  <ArrowRight size={16} className="dash-delete-option-btn__arrow" />
+                </button>
+
+                <button
+                  type="button"
+                  className="dash-delete-option-btn"
+                  onClick={() => {
+                    setDeleteAccountError('');
+                    setDeleteAccountMode('new_admin');
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                      Add new Organisation Administrator
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
+                      Assign a new admin (verified via email link, Org Code &amp; OTP) and delete your account.
+                    </div>
+                  </div>
+                  <ArrowRight size={16} className="dash-delete-option-btn__arrow" />
+                </button>
+
+                <button
+                  type="button"
+                  className="dash-delete-option-btn"
+                  onClick={() => {
+                    setDeleteAccountError('');
+                    setDeleteAccountMode('delete_org');
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                      Delete account along with organisation
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
+                      Permanently remove your account and the entire organisation workspace.
+                    </div>
+                  </div>
+                  <ArrowRight size={16} className="dash-delete-option-btn__arrow" />
+                </button>
+              </div>
+            ) : deleteAccountMode === 'transfer_manager' ? (
+              /* Option 1: Select Campaign Manager */
+              (() => {
+                const eligibleManagers = managers.filter(
+                  m => !m.isPendingInvite && m.id && m.status === 'active'
+                );
+                return (
+                  <form onSubmit={handleTransferToManager}>
+                    <div style={{ marginBottom: '1.15rem' }}>
+                      <label className="dash-label">Select Campaign Manager *</label>
+                      {eligibleManagers.length === 0 ? (
+                        <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', padding: '0.6rem 0' }}>
+                          No active Campaign Managers found in your organisation.
+                        </div>
+                      ) : (
+                        <select
+                          required
+                          className="dash-select"
+                          value={transferManagerId}
+                          onChange={e => setTransferManagerId(e.target.value)}
+                        >
+                          <option value="">Choose a Campaign Manager...</option>
+                          {eligibleManagers.map(m => (
+                            <option key={m.id} value={m.id}>
+                              {`${m.first_name || ''} ${m.last_name || ''}`.trim()} ({m.email})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+                      <button
+                        type="button"
+                        className="dash-btn-secondary"
+                        disabled={deleteAccountLoading}
+                        onClick={() => {
+                          setDeleteAccountError('');
+                          setDeleteAccountMode(null);
+                        }}
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="submit"
+                        className="dash-btn-primary"
+                        disabled={deleteAccountLoading || eligibleManagers.length === 0 || !transferManagerId}
+                        style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                      >
+                        {deleteAccountLoading ? 'Transferring...' : 'Transfer & Delete Account'}
+                      </button>
+                    </div>
+                  </form>
+                );
+              })()
+            ) : deleteAccountMode === 'new_admin' ? (
+              /* Option 2: New Admin Personal Details + Org Code + OTP */
+              <form onSubmit={handleCreateAndTransferAdmin}>
+                <div className="dash-form-grid" style={{ marginBottom: '0.75rem' }}>
+                  <div>
+                    <label className="dash-label">First Name *</label>
+                    <input
+                      type="text"
+                      required
+                      className="dash-input"
+                      value={newAdminForm.firstName}
+                      onChange={e => setNewAdminForm(p => ({ ...p, firstName: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="dash-label">Last Name *</label>
+                    <input
+                      type="text"
+                      required
+                      className="dash-input"
+                      value={newAdminForm.lastName}
+                      onChange={e => setNewAdminForm(p => ({ ...p, lastName: e.target.value }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="dash-label">Official Email *</label>
+                    <input
+                      type="email"
+                      required
+                      className="dash-input"
+                      placeholder={
+                        orgProfile?.domain || user?.domain
+                          ? `user@${orgProfile?.domain || user?.domain}`
+                          : 'user@company.com'
+                      }
+                      value={newAdminForm.email}
+                      onChange={e => {
+                        setNewAdminForm(p => ({ ...p, email: e.target.value }));
+                        if (deleteAccountError) setDeleteAccountError('');
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="dash-label">Contact Phone (10 Digits)</label>
+                    <input
+                      type="tel"
+                      maxLength={10}
+                      className="dash-input"
+                      placeholder="Enter 10-digit phone number"
+                      value={newAdminForm.phone}
+                      onChange={e =>
+                        setNewAdminForm(p => ({
+                          ...p,
+                          phone: e.target.value.replace(/\D/g, '').slice(0, 10),
+                        }))
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="dash-label">Department *</label>
+                    {configuredDepartments.length > 0 ? (
+                      <select
+                        required
+                        className="dash-select"
+                        value={
+                          resolveCanonicalDepartment(newAdminForm.department, {
+                            primaryDepartments: configuredDepartments,
+                          }).canonical
+                        }
+                        onChange={e => {
+                          setNewAdminForm(p => ({ ...p, department: e.target.value }));
+                          if (deleteAccountError) setDeleteAccountError('');
+                        }}
+                      >
+                        <option value="">Select department</option>
+                        {configuredDepartments.map(dept => (
+                          <option key={dept} value={dept}>
+                            {dept}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        required
+                        className="dash-input"
+                        placeholder="Enter department"
+                        value={newAdminForm.department}
+                        onChange={e => setNewAdminForm(p => ({ ...p, department: e.target.value }))}
+                      />
+                    )}
+                  </div>
+                  <div>
+                    <label className="dash-label">Designation</label>
+                    <input
+                      type="text"
+                      className="dash-input"
+                      placeholder="Organisation Administrator"
+                      value={newAdminForm.designation}
+                      onChange={e => setNewAdminForm(p => ({ ...p, designation: e.target.value }))}
+                    />
+                  </div>
+                </div>
+
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: '1.1rem', lineHeight: 1.45 }}>
+                  A verification link and 6-digit OTP (valid 24 hours) will be sent to this email. Your account will stay active until they verify via Organisation Code and OTP.
+                </p>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={deleteAccountLoading}
+                    onClick={() => {
+                      setDeleteAccountError('');
+                      setDeleteAccountMode(null);
+                    }}
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    className="dash-btn-primary"
+                    disabled={deleteAccountLoading}
+                    style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                  >
+                    {deleteAccountLoading ? 'Sending...' : 'Send Verification Link'}
+                  </button>
+                </div>
+              </form>
+            ) : deleteAccountMode === 'pending_verification' ? (
+              /* Option 2 Pending Verification View (Old Admin stays active until verified) */
+              <div>
+                <div
+                  style={{
+                    padding: '0.85rem 0.95rem',
+                    borderRadius: '8px',
+                    background: 'rgba(194, 65, 12, 0.08)',
+                    border: '1px solid rgba(194, 65, 12, 0.25)',
+                    color: '#9a3412',
+                    fontSize: '0.86rem',
+                    fontWeight: 600,
+                    marginBottom: '0.85rem',
+                    lineHeight: 1.45,
+                  }}
+                >
+                  Waiting for <strong>{pendingAdminTransfer?.email}</strong> to verify via their email link.
+                </div>
+                <p style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', marginBottom: '0.75rem', lineHeight: 1.5 }}>
+                  Your Administrator account will remain active until the new administrator verifies using the Organisation Code and OTP.
+                </p>
+                {pendingAdminTransfer?.expiresAt && (
+                  <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: '1.15rem' }}>
+                    Link expires at: {new Date(pendingAdminTransfer.expiresAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST (24h limit)
+                  </p>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={deleteAccountLoading}
+                    onClick={handleCancelPendingTransfer}
+                    style={{ color: '#dc2626', borderColor: 'rgba(220, 38, 38, 0.3)' }}
+                  >
+                    {deleteAccountLoading ? 'Cancelling...' : 'Cancel Transfer'}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    onClick={closeDeleteAccountModal}
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* Option 3: Confirm Delete Account & Organisation */
+              <div>
+                <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.25rem', lineHeight: 1.5 }}>
+                  Permanently delete your account along with <strong>{orgProfile?.name || user?.orgName || 'this organisation'}</strong>? This cannot be undone.
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+                  <button
+                    type="button"
+                    className="dash-btn-secondary"
+                    disabled={deleteAccountLoading}
+                    onClick={() => {
+                      setDeleteAccountError('');
+                      setDeleteAccountMode(null);
+                    }}
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn-primary"
+                    disabled={deleteAccountLoading}
+                    onClick={handleDeleteOrgAndAdmin}
+                    style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                  >
+                    {deleteAccountLoading ? 'Deleting...' : 'Delete Organisation'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>,
         document.body

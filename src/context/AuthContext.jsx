@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useState, useEffect, useRef } from 'react';
 import api from '../services/api';
 
 const AuthContext = createContext(null);
@@ -14,10 +14,16 @@ export function AuthProvider({ children }) {
     }
   });
   const [loading, setLoading] = useState(true);
+  const skipNextMeRef = useRef(false);
 
   // Sync session on mount
   useEffect(() => {
     async function loadUser() {
+      if (skipNextMeRef.current) {
+        skipNextMeRef.current = false;
+        setLoading(false);
+        return;
+      }
       if (token) {
         try {
           const res = await api.get('/auth/me');
@@ -25,7 +31,9 @@ export function AuthProvider({ children }) {
           localStorage.setItem('potentpolicy_user', JSON.stringify(res.user));
         } catch (err) {
           console.warn('Session expired or invalid:', err.message);
-          logout();
+          if (err.status === 401 || err.status === 403) {
+            logout();
+          }
         }
       }
       setLoading(false);
@@ -34,6 +42,7 @@ export function AuthProvider({ children }) {
   }, [token]);
 
   const login = (newToken, newUser) => {
+    skipNextMeRef.current = true;
     localStorage.setItem('potentpolicy_token', newToken);
     localStorage.setItem('potentpolicy_user', JSON.stringify(newUser));
     setToken(newToken);

@@ -80,12 +80,16 @@ export default function RegisterManagerPage() {
       }
 
       const inv = res.invitation;
+      const orgDepts = Array.isArray(inv.primaryDepartments) ? inv.primaryDepartments : [];
+      const matchedDept = inv.department
+        ? orgDepts.find(d => d.toLowerCase() === String(inv.department).trim().toLowerCase()) || ''
+        : '';
       setInvitationData(inv);
       setActiveToken(inv.token || tokenToUse);
       setForm({
         fullName: inv.fullName || `${inv.firstName || ''} ${inv.lastName || ''}`.trim(),
         email: inv.email || '',
-        department: inv.department || '',
+        department: orgDepts.length > 0 ? matchedDept : inv.department || '',
         designation: inv.designation || '',
         phone: inv.phone || '',
         password: '',
@@ -122,7 +126,8 @@ export default function RegisterManagerPage() {
 
   const handleFormChange = e => {
     const { name, value } = e.target;
-    setForm(p => ({ ...p, [name]: value }));
+    const nextVal = name === 'phone' ? value.replace(/\D/g, '').slice(0, 10) : value;
+    setForm(p => ({ ...p, [name]: nextVal }));
     if (formErrors[name]) setFormErrors(p => ({ ...p, [name]: '' }));
     if (submitError) setSubmitError('');
   };
@@ -134,9 +139,7 @@ export default function RegisterManagerPage() {
     if (!form.designation.trim()) errs.designation = 'Designation is required.';
 
     const phoneClean = (form.phone || '').trim().replace(/\D/g, '');
-    if (!phoneClean) {
-      errs.phone = 'Contact number is required.';
-    } else if (!/^[0-9]{10}$/.test(phoneClean)) {
+    if (phoneClean.length > 0 && !/^[0-9]{10}$/.test(phoneClean)) {
       errs.phone = 'Contact number must be exactly 10 digits.';
     }
 
@@ -240,7 +243,7 @@ export default function RegisterManagerPage() {
             {invitationData?.orgName && (
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
                 <span style={{ color: 'var(--text-tertiary)' }}>Organisation:</span>
-                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{invitationData.orgName} ({invitationData.orgCode})</span>
+                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{invitationData.orgName}</span>
               </div>
             )}
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -553,7 +556,7 @@ export default function RegisterManagerPage() {
                   </div>
 
                   <div className="form-group">
-                    <label className="form-label" htmlFor="mgr-email">Official Email (Assigned by Admin)</label>
+                    <label className="form-label" htmlFor="mgr-email">Official Email</label>
                     <div style={{ position: 'relative' }}>
                       <input
                         id="mgr-email"
@@ -562,9 +565,24 @@ export default function RegisterManagerPage() {
                         className="form-input"
                         value={form.email}
                         disabled
-                        style={{ background: 'var(--bg-subtle)', cursor: 'not-allowed', color: 'var(--text-secondary)' }}
+                        style={{
+                          background: 'var(--bg-subtle)',
+                          cursor: 'not-allowed',
+                          color: 'var(--text-secondary)',
+                          paddingRight: '2.5rem',
+                        }}
                       />
-                      <Mail size={14} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-tertiary)' }} />
+                      <Mail
+                        size={14}
+                        style={{
+                          position: 'absolute',
+                          right: '12px',
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          color: 'var(--text-tertiary)',
+                          pointerEvents: 'none',
+                        }}
+                      />
                     </div>
                   </div>
                 </div>
@@ -572,15 +590,32 @@ export default function RegisterManagerPage() {
                 <div className="reg-row reg-row--two">
                   <div className="form-group">
                     <label className="form-label" htmlFor="mgr-dept">Department *</label>
-                    <input
-                      id="mgr-dept"
-                      name="department"
-                      type="text"
-                      className={`form-input ${formErrors.department ? 'error' : ''}`}
-                      placeholder="Enter department"
-                      value={form.department}
-                      onChange={handleFormChange}
-                    />
+                    {Array.isArray(invitationData?.primaryDepartments) && invitationData.primaryDepartments.length > 0 ? (
+                      <select
+                        id="mgr-dept"
+                        name="department"
+                        className={`form-input ${formErrors.department ? 'error' : ''}`}
+                        value={form.department}
+                        onChange={handleFormChange}
+                      >
+                        <option value="">Select department...</option>
+                        {invitationData.primaryDepartments.map(dept => (
+                          <option key={dept} value={dept}>
+                            {dept}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id="mgr-dept"
+                        name="department"
+                        type="text"
+                        className={`form-input ${formErrors.department ? 'error' : ''}`}
+                        placeholder="Enter department"
+                        value={form.department}
+                        onChange={handleFormChange}
+                      />
+                    )}
                     {formErrors.department && <span className="form-error">{formErrors.department}</span>}
                   </div>
 
@@ -601,7 +636,7 @@ export default function RegisterManagerPage() {
 
                 <div className="reg-row reg-row--full">
                   <div className="form-group">
-                    <label className="form-label" htmlFor="mgr-phone">Contact Number * (10 Digits)</label>
+                    <label className="form-label" htmlFor="mgr-phone">Contact Number (Optional, 10 Digits)</label>
                     <div style={{ position: 'relative' }}>
                       <input
                         id="mgr-phone"
@@ -609,12 +644,23 @@ export default function RegisterManagerPage() {
                         type="tel"
                         maxLength={10}
                         className={`form-input ${formErrors.phone ? 'error' : ''}`}
-                        placeholder="Enter 10-digit phone number"
+                        placeholder="Enter 10-digit phone number (optional)"
                         value={form.phone}
                         onChange={handleFormChange}
                         autoComplete="tel"
+                        style={{ paddingRight: '2.5rem' }}
                       />
-                      <Phone size={14} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-tertiary)' }} />
+                      <Phone
+                        size={14}
+                        style={{
+                          position: 'absolute',
+                          right: '12px',
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          color: 'var(--text-tertiary)',
+                          pointerEvents: 'none',
+                        }}
+                      />
                     </div>
                     {formErrors.phone && <span className="form-error">{formErrors.phone}</span>}
                   </div>

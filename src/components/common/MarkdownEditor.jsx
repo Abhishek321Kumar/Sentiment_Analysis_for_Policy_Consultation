@@ -377,36 +377,35 @@ export default function MarkdownEditor({
         {/* Formatting Actions */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.2rem', flexWrap: 'wrap' }}>
           {/* Headings */}
-          <button
-            type="button"
-            title="Toggle Heading 1 (#)"
-            disabled={activeTab === 'preview'}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => toggleLinePrefix('# ')}
-            style={toolbarBtnStyle}
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '2px',
+              background: 'var(--bg-card, #ffffff)',
+              border: '1px solid var(--border-color)',
+              borderRadius: '6px',
+              padding: '2px',
+            }}
           >
-            <span style={{ fontWeight: 800, fontSize: '0.8rem' }}>H1</span>
-          </button>
-          <button
-            type="button"
-            title="Toggle Heading 2 (##)"
-            disabled={activeTab === 'preview'}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => toggleLinePrefix('## ')}
-            style={toolbarBtnStyle}
-          >
-            <span style={{ fontWeight: 700, fontSize: '0.78rem' }}>H2</span>
-          </button>
-          <button
-            type="button"
-            title="Toggle Heading 3 (###)"
-            disabled={activeTab === 'preview'}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => toggleLinePrefix('### ')}
-            style={toolbarBtnStyle}
-          >
-            <span style={{ fontWeight: 600, fontSize: '0.75rem' }}>H3</span>
-          </button>
+            {[
+              { label: 'H1', prefix: '# ', title: 'Toggle Heading 1 (#)' },
+              { label: 'H2', prefix: '## ', title: 'Toggle Heading 2 (##)' },
+              { label: 'H3', prefix: '### ', title: 'Toggle Heading 3 (###)' },
+            ].map(item => (
+              <button
+                key={item.label}
+                type="button"
+                title={item.title}
+                disabled={activeTab === 'preview'}
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => toggleLinePrefix(item.prefix)}
+                style={headingBtnStyle}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
 
           <div style={toolbarDividerStyle} />
 
@@ -625,14 +624,42 @@ const toolbarBtnStyle = {
   background: 'transparent',
   border: '1px solid transparent',
   borderRadius: '5px',
-  padding: '0.25rem 0.45rem',
+  padding: 0,
+  margin: 0,
   color: 'var(--text-primary)',
   cursor: 'pointer',
   display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
-  minWidth: '26px',
-  height: '26px',
+  width: '28px',
+  height: '28px',
+  lineHeight: 1,
+  fontFamily: "'Inter', sans-serif",
+  boxSizing: 'border-box',
+  verticalAlign: 'middle',
+  transition: 'all 0.15s ease',
+};
+
+const headingBtnStyle = {
+  background: 'transparent',
+  border: 'none',
+  borderRadius: '4px',
+  padding: '0 6px',
+  margin: 0,
+  color: 'var(--text-primary)',
+  cursor: 'pointer',
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  height: '24px',
+  minWidth: '28px',
+  fontSize: '0.73rem',
+  fontWeight: 700,
+  lineHeight: 1,
+  letterSpacing: '-0.02em',
+  fontFamily: "'Inter', sans-serif",
+  boxSizing: 'border-box',
+  verticalAlign: 'middle',
   transition: 'all 0.15s ease',
 };
 

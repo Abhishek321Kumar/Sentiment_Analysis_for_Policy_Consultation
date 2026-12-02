@@ -10,6 +10,8 @@ import RegisterManagerPage from './pages/RegisterManagerPage';
 import ResetPasswordPage from './pages/ResetPasswordPage';
 import ParticipatePage from './pages/ParticipatePage';
 import VerifyStakeholderPage from './pages/VerifyStakeholderPage';
+import VerifyAdminTransferPage from './pages/VerifyAdminTransferPage';
+import SharedAnalysisPage from './pages/SharedAnalysisPage';
 import DashboardPage from './pages/DashboardPage';
 import UnauthorisedPage from './pages/UnauthorisedPage';
 import DevOutboxPage from './pages/DevOutboxPage';
@@ -28,6 +30,8 @@ function Layout() {
     '/forgot-password',
     '/participate',
     '/verify-stakeholder',
+    '/verify-admin-transfer',
+    '/shared-analysis',
     '/dev/outbox',
   ].includes(location.pathname);
   const isDashboard = location.pathname.startsWith('/dashboard');
@@ -46,6 +50,8 @@ function Layout() {
           <Route path="/forgot-password" element={<ResetPasswordPage />} />
           <Route path="/participate" element={<ParticipatePage />} />
           <Route path="/verify-stakeholder" element={<VerifyStakeholderPage />} />
+          <Route path="/verify-admin-transfer" element={<VerifyAdminTransferPage />} />
+          <Route path="/shared-analysis" element={<SharedAnalysisPage />} />
           <Route
             path="/dashboard/*"
             element={

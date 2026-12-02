@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
 import dotenv from 'dotenv';
+import { normalizePrimaryDepartments } from './utils/departmentQuota.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -47,7 +48,12 @@ async function createDatabaseConnection() {
       const realPool = new pg.Pool({
         connectionString: cleanedUrl,
         connectionTimeoutMillis: 15000,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
         ssl: isCloudOrSsl ? { rejectUnauthorized: false } : undefined,
+      });
+      realPool.on('error', err => {
+        console.warn('⚠️ PostgreSQL idle pool client error (recovering):', err.message);
       });
       // Test connection with retry
       try {
@@ -79,6 +85,12 @@ async function createDatabaseConnection() {
     returns: memDbInstance.public.getType('timestamp'),
     implementation: () => new Date(),
   });
+  memDbInstance.public.registerFunction({
+    name: 'trim',
+    args: [memDbInstance.public.getType('text')],
+    returns: memDbInstance.public.getType('text'),
+    implementation: str => (str == null ? null : String(str).trim()),
+  });
 
   const pgAdapter = memDbInstance.adapters.createPg();
   pool = new pgAdapter.Pool();
@@ -106,6 +118,77 @@ export async function initDb() {
         console.error('Error executing schema statement:', err.message, '\nStatement:', statement);
       }
     }
+  }
+
+  // Ensure additive email delivery columns exist on existing databases
+  const additiveMigrations = [
+    `ALTER TABLE stakeholders ADD COLUMN IF NOT EXISTS email_delivery_mode VARCHAR(20) NOT NULL DEFAULT 'POTENTMAIL'`,
+    `ALTER TABLE stakeholders ADD COLUMN IF NOT EXISTS invite_sent_at TIMESTAMP`,
+    `ALTER TABLE stakeholders ADD COLUMN IF NOT EXISTS invite_potentmail_status VARCHAR(20) DEFAULT 'PENDING'`,
+    `ALTER TABLE stakeholders ADD COLUMN IF NOT EXISTS invite_real_email_status VARCHAR(20) DEFAULT 'NOT_APPLICABLE'`,
+    `ALTER TABLE stakeholders ADD COLUMN IF NOT EXISTS invite_real_email_error TEXT`,
+    `ALTER TABLE campaign_participants ADD COLUMN IF NOT EXISTS delivery_mode VARCHAR(20) NOT NULL DEFAULT 'POTENTMAIL'`,
+    `ALTER TABLE campaign_participants ADD COLUMN IF NOT EXISTS potentmail_status VARCHAR(20) NOT NULL DEFAULT 'PENDING'`,
+    `ALTER TABLE campaign_participants ADD COLUMN IF NOT EXISTS real_email_status VARCHAR(20) NOT NULL DEFAULT 'NOT_APPLICABLE'`,
+    `ALTER TABLE campaign_participants ADD COLUMN IF NOT EXISTS real_email_error TEXT`,
+    `ALTER TABLE organisations ADD COLUMN IF NOT EXISTS primary_department_count INT DEFAULT 0`,
+    `CREATE TABLE IF NOT EXISTS admin_transfer_verifications (
+       id SERIAL PRIMARY KEY,
+       organisation_id INT REFERENCES organisations(id) ON DELETE CASCADE,
+       user_id INT REFERENCES users(id) ON DELETE CASCADE,
+       initiated_by INT REFERENCES users(id) ON DELETE SET NULL,
+       email VARCHAR(255) NOT NULL,
+       token VARCHAR(255) NOT NULL UNIQUE,
+       status VARCHAR(30) DEFAULT 'PENDING',
+       expires_at TIMESTAMP NOT NULL,
+       verified BOOLEAN DEFAULT FALSE,
+       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     )`,
+    `ALTER TABLE admin_transfer_verifications ADD COLUMN IF NOT EXISTS initiated_by INT REFERENCES users(id) ON DELETE SET NULL`,
+    `ALTER TABLE admin_transfer_verifications ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'PENDING'`,
+    `ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS scheduled_launch BOOLEAN DEFAULT FALSE`,
+    `CREATE TABLE IF NOT EXISTS analysis_share_links (
+       id SERIAL PRIMARY KEY,
+       organisation_id INT REFERENCES organisations(id) ON DELETE CASCADE,
+       campaign_id INT REFERENCES campaigns(id) ON DELETE CASCADE,
+       snapshot_id INT,
+       recipient_user_id INT REFERENCES users(id) ON DELETE CASCADE,
+       recipient_email VARCHAR(255) NOT NULL,
+       recipient_name VARCHAR(255),
+       recipient_role VARCHAR(50),
+       shared_by_user_id INT REFERENCES users(id) ON DELETE SET NULL,
+       shared_by_name VARCHAR(255),
+       token VARCHAR(255) NOT NULL UNIQUE,
+       campaign_title VARCHAR(255),
+       campaign_code VARCHAR(50),
+       analysis_payload TEXT NOT NULL,
+       expires_at TIMESTAMP NOT NULL,
+       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     )`,
+  ];
+  for (const sql of additiveMigrations) {
+    try {
+      await pool.query(sql);
+    } catch (err) {
+      if (!err.message.includes('already exists')) {
+        console.warn('Note running additive schema migration:', err.message);
+      }
+    }
+  }
+
+  // Backfill primary_department_count for pre-existing organisations that have primary_departments saved
+  try {
+    const legacyOrgs = await pool.query(
+      `SELECT id, primary_departments FROM organisations WHERE COALESCE(primary_department_count, 0) = 0 AND primary_departments IS NOT NULL`
+    );
+    for (const row of legacyOrgs.rows) {
+      const count = normalizePrimaryDepartments(row.primary_departments).length;
+      if (count > 0) {
+        await pool.query('UPDATE organisations SET primary_department_count = $1 WHERE id = $2', [count, row.id]);
+      }
+    }
+  } catch (err) {
+    console.warn('Note backfilling primary_department_count:', err.message);
   }
 }
 

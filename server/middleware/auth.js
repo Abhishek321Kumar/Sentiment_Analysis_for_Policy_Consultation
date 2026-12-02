@@ -7,6 +7,10 @@ export function generateToken(payload, expiresIn = '24h') {
   return jwt.sign(payload, JWT_SECRET, { expiresIn });
 }
 
+export function verifyToken(token) {
+  return jwt.verify(token, JWT_SECRET);
+}
+
 export function generateParticipationToken(payload, expiresIn = '2h') {
   return jwt.sign(payload, PARTICIPATION_SECRET, { expiresIn });
 }
@@ -69,6 +73,7 @@ export function authenticateParticipation(req, res, next) {
 
 export default {
   generateToken,
+  verifyToken,
   generateParticipationToken,
   authenticate,
   requireRole,

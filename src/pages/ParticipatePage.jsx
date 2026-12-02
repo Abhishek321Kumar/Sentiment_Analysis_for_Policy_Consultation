@@ -17,13 +17,16 @@ export default function ParticipatePage() {
   const [searchParams] = useSearchParams();
   const invitationTokenFromUrl = searchParams.get('token');
 
-  // Step: 'entry' | 'questions' | 'success' | 'already_submitted' | 'cancelled'
-  // Stakeholder must ALWAYS pass through the intermediate verification portal ('entry')
+  // Step: 'entry' | 'verify_otp' | 'questions' | 'success' | 'already_submitted' | 'cancelled'
+  // Stakeholder must ALWAYS pass through the intermediate verification portal ('entry' -> 'verify_otp')
   const [step, setStep] = useState('entry');
 
-  // Manual entry states (for campaign code + email flow)
+  // Manual entry & OTP verification states
   const [campaignCode, setCampaignCode] = useState(() => (searchParams.get('code') || '').toUpperCase());
   const [email, setEmail] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpNotice, setOtpNotice] = useState('');
+  const [resendingOtp, setResendingOtp] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -47,28 +50,83 @@ export default function ParticipatePage() {
     setStep('cancelled');
   };
 
-  // Pre-fill campaign code if provided in query params or resolve from token
+  // Pre-check consultation token when arriving from a PotentMail link:
+  // If already submitted -> show "Feedback Already Recorded" immediately.
+  // If not yet submitted -> pre-fill consultation code only and stay on Stakeholder Consultation Portal ('entry') so user enters email & verifies OTP.
   useEffect(() => {
     const code = searchParams.get('code');
     if (code) {
       setCampaignCode(code.toUpperCase());
-    } else if (invitationTokenFromUrl) {
-      api.get(`/participate/token/${encodeURIComponent(invitationTokenFromUrl.trim())}`)
+    }
+
+    if (invitationTokenFromUrl && invitationTokenFromUrl.trim()) {
+      const cleanToken = invitationTokenFromUrl.trim();
+      setLoading(true);
+      api.get(`/participate/token/${encodeURIComponent(cleanToken)}`)
         .then(res => {
-          const fetchedCode = res.campaign?.campaignCode || res.campaign?.campaign_code;
-          if (fetchedCode) {
-            setCampaignCode(fetchedCode.toUpperCase());
+          setLoading(false);
+          if (res.alreadySubmitted || res.submissionStatus === 'SUBMITTED') {
+            if (res.campaign) setCampaign(res.campaign);
+            if (res.stakeholder) setStakeholder(res.stakeholder);
+            setStep('already_submitted');
+            return;
           }
+          const fetchedCode = res.campaign?.campaignCode || res.campaign?.campaign_code;
+          if (fetchedCode) setCampaignCode(fetchedCode.toUpperCase());
+          if (res.campaign) setCampaign(res.campaign);
         })
-        .catch(() => {});
+        .catch(err => {
+          setLoading(false);
+          if (err?.status === 409 || err?.data?.alreadySubmitted) {
+            if (err.data?.campaign) setCampaign(err.data.campaign);
+            if (err.data?.stakeholder) setStakeholder(err.data.stakeholder);
+            setStep('already_submitted');
+          } else if (err?.message) {
+            setError(err.message);
+          }
+        });
     }
   }, [searchParams, invitationTokenFromUrl]);
 
-  // Manual entry submit
+  // Step 1: Request 6-digit email OTP from Consultation Portal
   const handleEntrySubmit = async e => {
     e.preventDefault();
     if (!campaignCode.trim() || !email.trim()) {
-      setError('Please provide both the campaign code and your registered official email.');
+      setError('Please provide both the consultation code and your registered official email.');
+      return;
+    }
+
+    setLoading(true);
+    setError('');
+    setOtpNotice('');
+
+    try {
+      const res = await api.post('/participate/request-otp', {
+        campaignCode: campaignCode.trim(),
+        email: email.trim(),
+      });
+
+      setOtpCode('');
+      setOtpNotice(res.message || `A 6-digit verification OTP has been sent to ${email.trim()}. Check your mail to continue.`);
+      setLoading(false);
+      setStep('verify_otp');
+    } catch (err) {
+      setLoading(false);
+      if (err?.status === 409 || err?.data?.alreadySubmitted) {
+        if (err.data?.campaign) setCampaign(err.data.campaign);
+        if (err.data?.stakeholder) setStakeholder(err.data.stakeholder);
+        setStep('already_submitted');
+        return;
+      }
+      setError(err.message || 'Invalid campaign code, consultation is closed, or email is not on the participant list.');
+    }
+  };
+
+  // Step 2: Verify 6-digit OTP shared through mail and open consultation questions
+  const handleVerifyOtpSubmit = async e => {
+    e.preventDefault();
+    if (!otpCode.trim() || otpCode.trim().length !== 6) {
+      setError('Please enter the 6-digit verification OTP sent to your email.');
       return;
     }
 
@@ -76,9 +134,10 @@ export default function ParticipatePage() {
     setError('');
 
     try {
-      const res = await api.post('/participate/enter', {
+      const res = await api.post('/participate/verify-otp', {
         campaignCode: campaignCode.trim(),
         email: email.trim(),
+        otp: otpCode.trim(),
       });
 
       setToken(res.invitationToken || res.token || '');
@@ -98,7 +157,34 @@ export default function ParticipatePage() {
       setStep('questions');
     } catch (err) {
       setLoading(false);
-      setError(err.message || 'Invalid campaign code, consultation is closed, or email is not on the participant list.');
+      if (err?.status === 409 || err?.data?.alreadySubmitted) {
+        if (err.data?.campaign) setCampaign(err.data.campaign);
+        if (err.data?.stakeholder) setStakeholder(err.data.stakeholder);
+        setStep('already_submitted');
+        return;
+      }
+      setError(err.message || 'Invalid or expired OTP code. Please try again.');
+    }
+  };
+
+  const handleResendOtp = async () => {
+    setResendingOtp(true);
+    setError('');
+    try {
+      const res = await api.post('/participate/request-otp', {
+        campaignCode: campaignCode.trim(),
+        email: email.trim(),
+      });
+      setOtpCode('');
+      setOtpNotice(res.message || `A fresh 6-digit OTP has been dispatched to ${email.trim()}.`);
+    } catch (err) {
+      if (err?.status === 409 || err?.data?.alreadySubmitted) {
+        setStep('already_submitted');
+        return;
+      }
+      setError(err.message || 'Failed to resend verification OTP.');
+    } finally {
+      setResendingOtp(false);
     }
   };
 
@@ -381,8 +467,114 @@ export default function ParticipatePage() {
                 className="dash-btn-primary"
                 style={{ width: '100%', justifyContent: 'center', padding: '0.75rem' }}
               >
-                {loading ? 'Validating Access...' : 'Enter Consultation'}
+                {loading ? 'Sending Verification OTP...' : 'Send Verification OTP'}
               </button>
+            </form>
+          </div>
+        )}
+
+        {/* ══════════════════════════════════════════════════════════════
+            OTP VERIFICATION STEP (MAIL OTP CHECK)
+           ══════════════════════════════════════════════════════════════ */}
+        {step === 'verify_otp' && (
+          <div>
+            <div style={{ marginBottom: '1.5rem' }}>
+              <h2 style={{ fontSize: '1.45rem', fontFamily: 'Outfit, sans-serif', margin: '0 0 0.5rem 0', color: 'var(--text-primary)' }}>
+                Verify Email OTP
+              </h2>
+              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', margin: 0, lineHeight: 1.5 }}>
+                Enter the 6-digit verification code sent to <strong>{email}</strong> (check PotentMail) to open the consultation form.
+              </p>
+            </div>
+
+            {otpNotice && (
+              <div
+                style={{
+                  background: 'rgba(16, 185, 129, 0.08)',
+                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                  color: '#059669',
+                  padding: '0.75rem 1rem',
+                  borderRadius: '8px',
+                  fontSize: '0.84rem',
+                  marginBottom: '1.15rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.55rem',
+                }}
+              >
+                <CheckCircle2 size={16} />
+                <span>{otpNotice}</span>
+              </div>
+            )}
+
+            {error && (
+              <div
+                style={{
+                  background: 'rgba(239, 68, 68, 0.08)',
+                  border: '1px solid var(--sentiment-negative)',
+                  color: 'var(--sentiment-negative)',
+                  padding: '0.8rem 1rem',
+                  borderRadius: '8px',
+                  fontSize: '0.85rem',
+                  marginBottom: '1.25rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.6rem',
+                }}
+              >
+                <AlertCircle size={16} />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleVerifyOtpSubmit}>
+              <div style={{ marginBottom: '1.35rem' }}>
+                <label className="dash-label">6-Digit Verification OTP *</label>
+                <input
+                  type="text"
+                  required
+                  inputMode="numeric"
+                  maxLength={6}
+                  className="dash-input"
+                  placeholder="Enter 6-digit OTP"
+                  value={otpCode}
+                  onChange={e => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  style={{ fontFamily: 'monospace', letterSpacing: '0.25em', fontSize: '1.15rem', fontWeight: 700, textAlign: 'center' }}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || otpCode.length !== 6}
+                className="dash-btn-primary"
+                style={{ width: '100%', justifyContent: 'center', padding: '0.75rem', marginBottom: '0.85rem' }}
+              >
+                {loading ? 'Verifying OTP...' : 'Verify OTP & Continue'}
+              </button>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStep('entry');
+                    setOtpCode('');
+                    setError('');
+                    setOtpNotice('');
+                  }}
+                  className="dash-btn-secondary dash-btn-sm"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                >
+                  <ArrowLeft size={13} /> Change Email
+                </button>
+                <button
+                  type="button"
+                  disabled={resendingOtp}
+                  onClick={handleResendOtp}
+                  className="dash-btn-secondary dash-btn-sm"
+                >
+                  {resendingOtp ? 'Resending...' : 'Resend OTP'}
+                </button>
+              </div>
             </form>
           </div>
         )}

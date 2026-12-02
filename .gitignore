@@ -22,6 +22,15 @@ dist-ssr
 !.env.example
 *.env
 *.env.local
+server/.env
+
+# Python / NLP service artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
 
 *.local
 

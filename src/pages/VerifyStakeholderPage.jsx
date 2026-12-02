@@ -204,7 +204,7 @@ export default function VerifyStakeholderPage() {
                     setOrgCode(e.target.value.toUpperCase());
                     if (error) setError('');
                   }}
-                  placeholder="e.g. DEMOORG2026"
+                  placeholder="e.g. ORG2026"
                   autoFocus
                   style={{
                     width: '100%',

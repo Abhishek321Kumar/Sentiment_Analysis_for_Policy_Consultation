@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   Eye, EyeOff, UserPlus, AlertCircle, CheckCircle2,
   Building2, ShieldCheck, Copy, ArrowRight, ArrowLeft,
-  RotateCw, KeyRound, Check, Upload, Globe, MapPin,
+  RotateCw, KeyRound, Check, Upload, MapPin,
   Users, Layers, Plus, X, Edit3, Sun, Moon, User
 } from 'lucide-react';
 import api from '../services/api';
@@ -51,6 +51,16 @@ export const ORG_SIZE_OPTIONS = [
   { id: 'Large (251–1000 employees)', label: 'Large', range: '251–1000 employees' },
   { id: 'Enterprise (1000+ employees)', label: 'Enterprise', range: '1000+ employees' },
 ];
+
+export function getCompanySizeFromEmployeeCount(countVal) {
+  const n = Number(countVal);
+  if (!Number.isFinite(n) || n < 1) return '';
+  if (n <= 10) return 'Micro (1–10 employees)';
+  if (n <= 50) return 'Small (11–50 employees)';
+  if (n <= 250) return 'Medium (51–250 employees)';
+  if (n <= 1000) return 'Large (251–1000 employees)';
+  return 'Enterprise (1000+ employees)';
+}
 
 export const ORG_STRUCTURE_OPTIONS = ['Centralised', 'Decentralised', 'Hybrid'];
 
@@ -149,6 +159,10 @@ export default function RegisterPage() {
   const [generatedOrgCode, setGeneratedOrgCode] = useState('');
   const [copied, setCopied] = useState(false);
 
+  // Pre-organisation Work Email OTP Verification Token
+  const [regVerificationToken, setRegVerificationToken] = useState('');
+  const [verifiedEmailAddress, setVerifiedEmailAddress] = useState('');
+
   // Validation & UI State
   const [errors, setErrors] = useState({});
   const [showPass, setShowPass] = useState(false);
@@ -209,6 +223,33 @@ export default function RegisterPage() {
     return () => clearTimeout(timer);
   }, [cooldown]);
 
+  // Warn user via browser reload confirmation if registration has unsaved progress
+  useEffect(() => {
+    const hasFormProgress = Boolean(
+      form.orgName ||
+        form.fullName ||
+        form.designation ||
+        form.email ||
+        form.phone ||
+        form.password ||
+        form.confirmPassword ||
+        form.agreeTerms
+    );
+    const hasRegistrationProgress =
+      step !== 'org_code' && (step === 'otp' || step === 'profile' || hasFormProgress);
+
+    if (!hasRegistrationProgress) return undefined;
+
+    const handleBeforeUnload = e => {
+      e.preventDefault();
+      e.returnValue = '';
+      return '';
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [step, form]);
+
   const handleFormChange = e => {
     const { name, value, type, checked } = e.target;
     let finalVal = type === 'checkbox' ? checked : value;
@@ -225,9 +266,39 @@ export default function RegisterPage() {
     let finalVal = type === 'checkbox' ? checked : value;
     if (name === 'contactNumber' || name === 'adminPhone') {
       finalVal = value.replace(/\D/g, '').slice(0, 10);
+    } else if (name === 'postalCode') {
+      finalVal = value.replace(/\D/g, '').slice(0, 10);
     }
-    setOrgData(p => ({ ...p, [name]: finalVal }));
-    if (wizardErrors[name]) setWizardErrors(p => ({ ...p, [name]: '' }));
+
+    if (name === 'employeeCount') {
+      const autoSize = getCompanySizeFromEmployeeCount(finalVal);
+      setOrgData(p => ({
+        ...p,
+        employeeCount: finalVal,
+        ...(autoSize ? { companySize: autoSize } : {}),
+      }));
+      setWizardErrors(p => ({
+        ...p,
+        employeeCount: '',
+        ...(autoSize ? { companySize: '' } : {}),
+      }));
+    } else {
+      setOrgData(p => ({ ...p, [name]: finalVal }));
+      if (name === 'departmentCount') {
+        const nextCount = Number(finalVal);
+        setWizardErrors(p => ({
+          ...p,
+          departmentCount: '',
+          primaryDepartments:
+            Number.isFinite(nextCount) && nextCount >= 1 && orgData.primaryDepartments.length > nextCount
+              ? `You selected ${orgData.primaryDepartments.length} department(s), which exceeds Number of Departments (${nextCount}).`
+              : '',
+        }));
+      } else if (wizardErrors[name]) {
+        setWizardErrors(p => ({ ...p, [name]: '' }));
+      }
+    }
+
     if (apiError) setApiError('');
   };
 
@@ -253,28 +324,79 @@ export default function RegisterPage() {
 
   // Toggle Primary Department Chip
   const toggleDepartmentChip = dept => {
-    setOrgData(p => {
-      const exists = p.primaryDepartments.includes(dept);
-      return {
+    const exists = orgData.primaryDepartments.some(d => d.toLowerCase() === dept.toLowerCase());
+    const enteredCount = Number(orgData.departmentCount);
+    if (!exists && Number.isFinite(enteredCount) && enteredCount >= 1 && orgData.primaryDepartments.length >= enteredCount) {
+      setWizardErrors(p => ({
         ...p,
-        primaryDepartments: exists
-          ? p.primaryDepartments.filter(d => d !== dept)
-          : [...p.primaryDepartments, dept],
-      };
-    });
+        primaryDepartments: `Departments (${orgData.primaryDepartments.length}) cannot exceed Number of Departments (${enteredCount}). Increase Number of Departments or deselect another department first.`,
+      }));
+      return;
+    }
+
+    const nextDepts = exists
+      ? orgData.primaryDepartments.filter(d => d.toLowerCase() !== dept.toLowerCase())
+      : [...orgData.primaryDepartments, dept];
+
+    setOrgData(p => ({
+      ...p,
+      primaryDepartments: nextDepts,
+    }));
+
+    if (Number.isFinite(enteredCount) && enteredCount >= 1) {
+      if (nextDepts.length > enteredCount) {
+        setWizardErrors(p => ({
+          ...p,
+          primaryDepartments: `Selected ${nextDepts.length} departments, which exceeds your entered Number of Departments (${enteredCount}).`,
+        }));
+      } else {
+        setWizardErrors(p => ({ ...p, primaryDepartments: '', departmentCount: '' }));
+      }
+    } else if (nextDepts.length > 0) {
+      setWizardErrors(p => ({ ...p, primaryDepartments: '' }));
+    }
   };
 
-  // Add Custom Department
+  // Add Custom Department(s) - supports comma-separated names (e.g. "Construction, Engineering")
   const handleAddCustomDepartment = () => {
-    const trimmed = customDeptInput.trim();
-    if (!trimmed) return;
-    if (!orgData.primaryDepartments.includes(trimmed)) {
-      setOrgData(p => ({
-        ...p,
-        primaryDepartments: [...p.primaryDepartments, trimmed],
-      }));
+    const candidates = customDeptInput
+      .split(',')
+      .map(s => s.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (candidates.length === 0) return;
+
+    const enteredCount = Number(orgData.departmentCount);
+    const hasLimit = Number.isFinite(enteredCount) && enteredCount >= 1;
+    const seen = new Set(orgData.primaryDepartments.map(d => d.toLowerCase()));
+    const nextDepts = [...orgData.primaryDepartments];
+    const skippedForQuota = [];
+
+    for (const item of candidates) {
+      const key = item.toLowerCase();
+      if (seen.has(key)) continue;
+      if (hasLimit && nextDepts.length >= enteredCount) {
+        skippedForQuota.push(item);
+        continue;
+      }
+      seen.add(key);
+      nextDepts.push(item);
     }
-    setCustomDeptInput('');
+
+    setOrgData(p => ({
+      ...p,
+      primaryDepartments: nextDepts,
+    }));
+
+    if (skippedForQuota.length > 0) {
+      setWizardErrors(p => ({
+        ...p,
+        primaryDepartments: `Departments (${nextDepts.length}) cannot exceed Number of Departments (${enteredCount}). Could not add: ${skippedForQuota.join(', ')}.`,
+      }));
+      setCustomDeptInput(skippedForQuota.join(', '));
+    } else {
+      setWizardErrors(p => ({ ...p, primaryDepartments: '', departmentCount: '' }));
+      setCustomDeptInput('');
+    }
   };
 
   const validateStep1 = () => {
@@ -311,8 +433,8 @@ export default function RegisterPage() {
     const emailTrim = form.email.trim();
     if (!emailTrim) {
       errs.email = 'Official work email is required.';
-    } else if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(emailTrim)) {
-      errs.email = 'Enter a valid official email address.';
+    } else if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(emailTrim)) {
+      errs.email = 'Enter a valid official email address with @ and domain name (e.g. name@company.com).';
     }
 
     const phoneTrim = form.phone.trim();
@@ -340,32 +462,56 @@ export default function RegisterPage() {
     return errs;
   };
 
-  // Step 1: Validate Admin & Org inputs and transition to wizard (In-memory only; no DB write yet)
-  const handleRegisterSubmit = e => {
+  // Step 1: Validate Admin & Org inputs, send email OTP (PotentMail + SMTP), and verify email before Org Wizard
+  const handleRegisterSubmit = async e => {
     e.preventDefault();
     const errs = validateStep1();
     if (Object.keys(errs).length) { setErrors(errs); return; }
 
     setApiError('');
+    setResendMessage('');
     isManualEditingAdminRef.current = false;
 
+    const cleanEmail = form.email.trim().toLowerCase();
+    const emailDomain = (cleanEmail.split('@')[1] || '').toLowerCase();
+
     // Pre-fill Organisation Wizard fields from Admin Registration inputs into in-memory state
-    const emailDomain = (form.email.split('@')[1] || '').toLowerCase();
     setOrgData(prev => ({
       ...prev,
       organisationName: form.orgName.trim(),
-      contactEmail: form.email.trim().toLowerCase(),
+      contactEmail: cleanEmail,
       contactNumber: form.phone.trim(),
       domain: emailDomain,
       adminFullName: form.fullName.trim(),
       adminDesignation: form.designation.trim(),
-      adminEmail: form.email.trim().toLowerCase(),
+      adminEmail: cleanEmail,
       adminPhone: form.phone.trim(),
     }));
 
-    setOrgWizardStep(1);
-    setStep('profile');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    // If this exact work email was already OTP-verified in the current session, proceed straight to Org Wizard
+    if (regVerificationToken && verifiedEmailAddress === cleanEmail) {
+      setOrgWizardStep(1);
+      setStep('profile');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const firstNamePart = form.fullName.trim().split(/\s+/)[0] || 'Administrator';
+      await api.post('/auth/request-registration-otp', {
+        email: cleanEmail,
+        firstName: firstNamePart,
+      });
+      setOtp('');
+      setCooldown(60);
+      setStep('otp');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      setApiError(err.message || 'Failed to send verification OTP to your work email.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleSaveTempAdmin = () => {
@@ -422,9 +568,25 @@ export default function RegisterPage() {
     setLoading(true);
     setApiError('');
 
+    const cleanEmail = form.email.trim().toLowerCase();
+
     try {
+      if (!user?.id) {
+        const res = await api.post('/auth/verify-registration-otp', {
+          email: cleanEmail,
+          otp: otp.trim(),
+        });
+        setRegVerificationToken(res.verificationToken || '');
+        setVerifiedEmailAddress(cleanEmail);
+        setLoading(false);
+        setOrgWizardStep(1);
+        setStep('profile');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
       const res = await api.post('/auth/verify-otp', {
-        email: form.email,
+        email: cleanEmail,
         otp: otp.trim(),
       });
 
@@ -449,7 +611,7 @@ export default function RegisterPage() {
         setOrgWizardStep(1);
         setStep('profile');
       } else {
-        navigate('/dashboard');
+        navigate('/dashboard', { replace: true });
       }
     } catch (err) {
       setLoading(false);
@@ -463,10 +625,20 @@ export default function RegisterPage() {
     setApiError('');
     setResendMessage('');
 
+    const cleanEmail = form.email.trim().toLowerCase();
+    const firstNamePart = form.fullName.trim().split(/\s+/)[0] || 'Administrator';
+
     try {
-      await api.post('/auth/resend-otp', { email: form.email });
+      if (!user?.id) {
+        await api.post('/auth/request-registration-otp', {
+          email: cleanEmail,
+          firstName: firstNamePart,
+        });
+      } else {
+        await api.post('/auth/resend-otp', { email: cleanEmail });
+      }
       setCooldown(60);
-      setResendMessage('A new verification code has been dispatched to your email.');
+      setResendMessage('A new 6-digit verification code has been sent to your email.');
     } catch (err) {
       setApiError(err.message || 'Failed to resend code.');
     }
@@ -537,14 +709,24 @@ export default function RegisterPage() {
         errs.city = 'City must contain valid characters.';
       }
 
-      if (orgData.postalCode.trim() && !/^[a-zA-Z0-9\s-]{3,10}$/.test(orgData.postalCode.trim())) {
-        errs.postalCode = 'Postal code must be 3-10 alphanumeric characters.';
+      const addrTrim = (orgData.registeredAddress || '').trim();
+      if (!addrTrim) {
+        errs.registeredAddress = 'Registered Office Address is required.';
+      } else if (addrTrim.length < 5) {
+        errs.registeredAddress = 'Please enter a valid Registered Office Address (at least 5 characters).';
+      }
+
+      const postalTrim = (orgData.postalCode || '').trim();
+      if (!postalTrim) {
+        errs.postalCode = 'Postal / ZIP Code is required.';
+      } else if (!/^\d{4,10}$/.test(postalTrim)) {
+        errs.postalCode = 'Postal / ZIP Code must be a number (4–10 digits).';
       }
 
       if (!orgData.contactEmail.trim()) {
         errs.contactEmail = 'Official Contact Email is required.';
-      } else if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(orgData.contactEmail.trim())) {
-        errs.contactEmail = 'Enter a valid Official Contact Email address.';
+      } else if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(orgData.contactEmail.trim())) {
+        errs.contactEmail = 'Enter a valid Official Contact Email with @ and domain name (e.g. contact@company.com).';
       }
 
       const contactNum = (orgData.contactNumber || '').trim();
@@ -574,17 +756,27 @@ export default function RegisterPage() {
     }
 
     if (targetStep === 3) {
-      if (!orgData.companySize) {
+      const expectedSize = getCompanySizeFromEmployeeCount(orgData.employeeCount);
+      if (expectedSize && orgData.companySize !== expectedSize) {
+        setOrgData(p => ({ ...p, companySize: expectedSize }));
+      }
+      if (!expectedSize && !orgData.companySize) {
         errs.companySize = 'Please select an Organisation Size Category.';
       }
       if (!orgData.employeeCount || Number(orgData.employeeCount) < 1) {
         errs.employeeCount = 'Approximate Employee / Member Count is required (minimum 1).';
       }
-      if (!orgData.departmentCount || Number(orgData.departmentCount) < 1) {
+      const deptCountNum = Number(orgData.departmentCount);
+      const selectedDeptCount = orgData.primaryDepartments?.length || 0;
+      if (!orgData.departmentCount || deptCountNum < 1) {
         errs.departmentCount = 'Number of Departments is required (minimum 1).';
       }
-      if (!orgData.primaryDepartments || orgData.primaryDepartments.length === 0) {
-        errs.primaryDepartments = 'Select at least one primary department.';
+      if (selectedDeptCount === 0) {
+        errs.primaryDepartments = 'Select at least one department.';
+      } else if (deptCountNum >= 1 && selectedDeptCount > deptCountNum) {
+        const excess = selectedDeptCount - deptCountNum;
+        errs.departmentCount = `Number of Departments (${deptCountNum}) cannot be less than your ${selectedDeptCount} selected department(s).`;
+        errs.primaryDepartments = `You selected ${selectedDeptCount} department(s), which exceeds Number of Departments (${deptCountNum}). Deselect ${excess} department${excess === 1 ? '' : 's'} or increase Number of Departments to at least ${selectedDeptCount}.`;
       }
     }
 
@@ -721,6 +913,7 @@ export default function RegisterPage() {
           email: (orgData.adminEmail || form.email).trim().toLowerCase(),
           phone: orgData.adminPhone.trim() || form.phone.trim(),
           password: form.password,
+          verificationToken: regVerificationToken || undefined,
         });
 
         // Log user into new administrator session with returned JWT token & user profile
@@ -1046,6 +1239,40 @@ export default function RegisterPage() {
                       <MapPin size={24} color="var(--brand-accent)" />
                     </div>
 
+                    <div className="org-wiz-grid-2">
+                      <div className="form-group">
+                        <label className="form-label">Registered Office Address *</label>
+                        <input
+                          type="text"
+                          name="registeredAddress"
+                          className={`form-input ${wizardErrors.registeredAddress ? 'error' : ''}`}
+                          placeholder="Street address, campus block, or building..."
+                          value={orgData.registeredAddress}
+                          onChange={handleOrgFieldChange}
+                        />
+                        {wizardErrors.registeredAddress && (
+                          <span className="form-error">{wizardErrors.registeredAddress}</span>
+                        )}
+                      </div>
+
+                      <div className="form-group">
+                        <label className="form-label">Postal / ZIP Code *</label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          name="postalCode"
+                          maxLength={10}
+                          className={`form-input ${wizardErrors.postalCode ? 'error' : ''}`}
+                          placeholder="e.g. 560001"
+                          value={orgData.postalCode}
+                          onChange={handleOrgFieldChange}
+                        />
+                        {wizardErrors.postalCode && (
+                          <span className="form-error">{wizardErrors.postalCode}</span>
+                        )}
+                      </div>
+                    </div>
+
                     <div className="org-wiz-grid-3">
                       <LocationFields
                         country={orgData.country}
@@ -1061,32 +1288,6 @@ export default function RegisterPage() {
                         errors={wizardErrors}
                         variant="wizard"
                       />
-                    </div>
-
-                    <div className="org-wiz-grid-2">
-                      <div className="form-group">
-                        <label className="form-label">Registered Office Address (Optional)</label>
-                        <input
-                          type="text"
-                          name="registeredAddress"
-                          className="form-input"
-                          placeholder="Street address, campus block, or building..."
-                          value={orgData.registeredAddress}
-                          onChange={handleOrgFieldChange}
-                        />
-                      </div>
-
-                      <div className="form-group">
-                        <label className="form-label">Postal / ZIP Code (Optional)</label>
-                        <input
-                          type="text"
-                          name="postalCode"
-                          className="form-input"
-                          placeholder="e.g. 560001"
-                          value={orgData.postalCode}
-                          onChange={handleOrgFieldChange}
-                        />
-                      </div>
                     </div>
 
                     <div className="org-wiz-grid-3">
@@ -1106,15 +1307,19 @@ export default function RegisterPage() {
                       </div>
 
                       <div className="form-group">
-                        <label className="form-label">Official Contact Number (Optional)</label>
+                        <label className="form-label">Official Contact Number * (10 Digits)</label>
                         <input
                           type="tel"
                           name="contactNumber"
-                          className="form-input"
+                          maxLength={10}
+                          className={`form-input ${wizardErrors.contactNumber ? 'error' : ''}`}
                           placeholder="Enter 10-digit phone number"
                           value={orgData.contactNumber}
                           onChange={handleOrgFieldChange}
                         />
+                        {wizardErrors.contactNumber && (
+                          <span className="form-error">{wizardErrors.contactNumber}</span>
+                        )}
                       </div>
 
                       <div className="form-group">
@@ -1129,20 +1334,6 @@ export default function RegisterPage() {
                         />
                         {wizardErrors.domain && <span className="form-error">{wizardErrors.domain}</span>}
                       </div>
-                    </div>
-
-                    <div
-                      style={{
-                        background: 'var(--bg-secondary)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: '10px',
-                        padding: '0.75rem 1rem',
-                        fontSize: '0.79rem',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      <Globe size={14} style={{ verticalAlign: 'middle', marginRight: '0.4rem', color: 'var(--brand-accent)' }} />
-                      <strong>Domain Governance Policy:</strong> The organisation domain (e.g. <code>{orgData.domain || 'company.com'}</code>) identifies official work email addresses, but does not automatically grant access to every person using that domain. Stakeholder eligibility remains strictly controlled by the Administrator through the Central Stakeholder Directory.
                     </div>
 
                     <div className="org-wiz-footer">
@@ -1173,19 +1364,37 @@ export default function RegisterPage() {
                       <label className="form-label">Organisation Size Category *</label>
                     </div>
                     <div className="org-size-grid">
-                      {ORG_SIZE_OPTIONS.map(sz => {
-                        const isSelected = orgData.companySize === sz.id;
-                        return (
-                          <div
-                            key={sz.id}
-                            className={`org-size-card ${isSelected ? 'selected' : ''}`}
-                            onClick={() => setOrgData(p => ({ ...p, companySize: sz.id }))}
-                          >
-                            <div className="org-size-card__name">{sz.label}</div>
-                            <div className="org-size-card__range">{sz.range}</div>
-                          </div>
-                        );
-                      })}
+                      {(() => {
+                        const expectedSizeForCount = getCompanySizeFromEmployeeCount(orgData.employeeCount);
+                        const effectiveSize = expectedSizeForCount || orgData.companySize;
+                        return ORG_SIZE_OPTIONS.map(sz => {
+                          const isSelected = effectiveSize === sz.id;
+                          return (
+                            <div
+                              key={sz.id}
+                              className={`org-size-card ${isSelected ? 'selected' : ''}`}
+                              onClick={() => {
+                                if (expectedSizeForCount && expectedSizeForCount !== sz.id) {
+                                  const matchedOpt = ORG_SIZE_OPTIONS.find(o => o.id === expectedSizeForCount);
+                                  setOrgData(p => ({ ...p, companySize: expectedSizeForCount }));
+                                  setWizardErrors(p => ({
+                                    ...p,
+                                    companySize: `Size category reflects your entered member count (${orgData.employeeCount} → ${matchedOpt?.label || expectedSizeForCount}). Update the employee count below to switch categories.`,
+                                  }));
+                                  return;
+                                }
+                                setOrgData(p => ({ ...p, companySize: sz.id }));
+                                if (wizardErrors.companySize) {
+                                  setWizardErrors(p => ({ ...p, companySize: '' }));
+                                }
+                              }}
+                            >
+                              <div className="org-size-card__name">{sz.label}</div>
+                              <div className="org-size-card__range">{sz.range}</div>
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                     {wizardErrors.companySize && (
                       <span className="form-error" style={{ display: 'block', marginBottom: '0.85rem' }}>
@@ -1260,7 +1469,33 @@ export default function RegisterPage() {
 
                     <div className="form-group" style={{ marginBottom: '1rem' }}>
                       <label className="form-label">
-                        Primary Departments (Select all that apply or add custom departments)
+                        Departments (Select up to your total department count){' '}
+                        {(() => {
+                          const selectedCount = orgData.primaryDepartments.length;
+                          const deptTotal = Number(orgData.departmentCount);
+                          const hasTotal = Number.isFinite(deptTotal) && deptTotal >= 1;
+                          const isWithinQuota = hasTotal && selectedCount > 0 && selectedCount <= deptTotal;
+                          const exceedsQuota = hasTotal && selectedCount > deptTotal;
+                          return (
+                            <span
+                              style={{
+                                fontWeight: '600',
+                                color: exceedsQuota
+                                  ? '#dc2626'
+                                  : isWithinQuota
+                                    ? '#16a34a'
+                                    : 'var(--text-muted)',
+                                fontSize: '0.78rem',
+                              }}
+                            >
+                              ({selectedCount}
+                              {hasTotal
+                                ? ` of ${deptTotal} total`
+                                : ' selected'}
+                              {exceedsQuota ? ' · Exceeds total count' : ''})
+                            </span>
+                          );
+                        })()}
                       </label>
                       <div className="org-dept-chips">
                         {COMMON_DEPARTMENTS.map(dept => {
@@ -1295,11 +1530,11 @@ export default function RegisterPage() {
                           ))}
                       </div>
 
-                      <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.75rem', maxWidth: '460px' }}>
+                      <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.75rem', maxWidth: '520px' }}>
                         <input
                           type="text"
                           className="form-input"
-                          placeholder="Add custom department name (e.g. Legal & Compliance)..."
+                          placeholder="Add custom department(s), comma-separated (e.g. Construction, Engineering)..."
                           value={customDeptInput}
                           onChange={e => setCustomDeptInput(e.target.value)}
                           onKeyDown={e => {
@@ -1318,8 +1553,13 @@ export default function RegisterPage() {
                           <Plus size={14} /> Add
                         </button>
                       </div>
+                      {wizardErrors.primaryDepartments && (
+                        <span className="form-error" style={{ marginTop: '0.45rem', display: 'block' }}>
+                          {wizardErrors.primaryDepartments}
+                        </span>
+                      )}
                       <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                        Note: Department counts entered during registration are approximate. Actual departments and stakeholders are managed by the Administrator in the directory.
+                        Note: Selected departments ({orgData.primaryDepartments.length}) must be less than or equal to your entered Number of Departments.
                       </span>
                     </div>
 
@@ -1487,26 +1727,30 @@ export default function RegisterPage() {
                             <Edit3 size={13} /> Edit
                           </button>
                         </div>
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem 1.5rem', marginTop: '0.5rem' }}>
-                          <div className="org-review-row" style={{ border: 'none', padding: '0.2rem 0' }}>
-                            <span style={{ color: 'var(--text-secondary)' }}>Size Category:</span>
-                            <span style={{ fontWeight: '600' }}>{orgData.companySize}</span>
+                        <div className="org-review-structure-grid">
+                          <div className="org-review-structure-col">
+                            <div className="org-review-kv">
+                              <span className="org-review-kv__label">Size Category:</span>
+                              <span className="org-review-kv__val">{orgData.companySize || '—'}</span>
+                            </div>
+                            <div className="org-review-kv">
+                              <span className="org-review-kv__label">Structure:</span>
+                              <span className="org-review-kv__val">{orgData.organisationStructure || '—'}</span>
+                            </div>
                           </div>
-                          <div className="org-review-row" style={{ border: 'none', padding: '0.2rem 0' }}>
-                            <span style={{ color: 'var(--text-secondary)' }}>Employees / Members:</span>
-                            <span style={{ fontWeight: '600' }}>{orgData.employeeCount || '—'}</span>
+                          <div className="org-review-structure-col">
+                            <div className="org-review-kv">
+                              <span className="org-review-kv__label">Employees / Members:</span>
+                              <span className="org-review-kv__val">{orgData.employeeCount || '—'}</span>
+                            </div>
+                            <div className="org-review-kv">
+                              <span className="org-review-kv__label">Total Departments:</span>
+                              <span className="org-review-kv__val">{orgData.departmentCount || '—'}</span>
+                            </div>
                           </div>
-                          <div className="org-review-row" style={{ border: 'none', padding: '0.2rem 0' }}>
-                            <span style={{ color: 'var(--text-secondary)' }}>Total Departments:</span>
-                            <span style={{ fontWeight: '600' }}>{orgData.departmentCount || '—'}</span>
-                          </div>
-                          <div className="org-review-row" style={{ border: 'none', padding: '0.2rem 0' }}>
-                            <span style={{ color: 'var(--text-secondary)' }}>Structure:</span>
-                            <span style={{ fontWeight: '600' }}>{orgData.organisationStructure}</span>
-                          </div>
-                          <div className="org-review-row" style={{ border: 'none', padding: '0.2rem 0', gridColumn: '1 / -1' }}>
-                            <span style={{ color: 'var(--text-secondary)' }}>Primary Departments:</span>
-                            <span style={{ fontWeight: '600' }}>{orgData.primaryDepartments?.join(', ') || '—'}</span>
+                          <div className="org-review-kv org-review-kv--full">
+                            <span className="org-review-kv__label">Departments:</span>
+                            <span className="org-review-kv__val">{orgData.primaryDepartments?.join(', ') || '—'}</span>
                           </div>
                         </div>
                       </div>
@@ -1669,7 +1913,7 @@ export default function RegisterPage() {
               <button
                 type="button"
                 className="reg-submit-btn"
-                onClick={() => navigate('/dashboard')}
+                onClick={() => navigate('/dashboard', { replace: true })}
                 style={{ maxWidth: '340px', margin: '0 auto' }}
               >
                 Go to Organisation Administrator Dashboard <ArrowRight size={15} />
@@ -1733,7 +1977,7 @@ export default function RegisterPage() {
                     value={tempAdminData.adminPhone}
                     maxLength={10}
                     onChange={e => {
-                      const v = e.target.value.replace(/\D/g, '');
+                      const v = e.target.value.replace(/\D/g, '').slice(0, 10);
                       setTempAdminData(p => ({ ...p, adminPhone: v }));
                       if (tempAdminErrors.phone) setTempAdminErrors(p => ({ ...p, phone: '' }));
                     }}
@@ -2008,7 +2252,7 @@ export default function RegisterPage() {
 
                 <button type="submit" className="reg-submit-btn" disabled={loading}>
                   <span className="reg-submit-btn__inner">
-                    Continue to Organisation Details <ArrowRight size={15} />
+                    {loading ? 'Sending Verification OTP...' : 'Send Verification OTP & Continue'} <ArrowRight size={15} />
                   </span>
                 </button>
               </form>
@@ -2029,7 +2273,7 @@ export default function RegisterPage() {
                   We&apos;ve sent a 6-digit verification code to <strong>{form.email}</strong>.
                 </p>
                 <div style={{ marginTop: '0.5rem', fontSize: '0.825rem', color: 'var(--brand-accent)' }}>
-                  💡 Demo mode: check incoming OTP in{' '}
+                  Check your email inbox or{' '}
                   <a
                     href="http://localhost:5174"
                     target="_blank"
@@ -2117,6 +2361,27 @@ export default function RegisterPage() {
                     }}
                   >
                     {cooldown > 0 ? `Resend code (${cooldown}s)` : 'Resend code'}
+                  </button>
+                </div>
+
+                <div style={{ textAlign: 'center', marginTop: '1rem' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApiError('');
+                      setResendMessage('');
+                      setStep('form');
+                    }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--text-secondary)',
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      textDecoration: 'underline',
+                    }}
+                  >
+                    &larr; Edit email or registration details
                   </button>
                 </div>
               </form>

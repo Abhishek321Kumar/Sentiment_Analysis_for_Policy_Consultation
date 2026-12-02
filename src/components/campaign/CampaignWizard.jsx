@@ -1,14 +1,26 @@
-import { useState, useMemo, useEffect, useRef } from 'react';
+import { useState, useMemo, useEffect, useRef, useImperativeHandle } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  FileText, ListFilter, Users, CheckCircle2, AlertCircle, ArrowRight,
-  ArrowLeft, Search, Filter, Plus, Save, Send, Calendar, CheckSquare, Square, Eye,
-  Trash2, X, RefreshCw, Edit3, Clock, ShieldCheck, Info
+  FileText, Users, CheckCircle2, AlertCircle, ArrowRight,
+  ArrowLeft, Search, Save, Send, CheckSquare, Eye,
+  Trash2, X, Edit3, Clock, ShieldCheck, Info, Loader2
 } from 'lucide-react';
 import CampaignFormBuilder from './CampaignFormBuilder';
 import CampaignPreviewModal from './CampaignPreviewModal';
 import MarkdownEditor from '../common/MarkdownEditor';
 import MarkdownViewer from '../common/MarkdownViewer';
+import IstTimePicker from '../common/IstTimePicker';
+import DeliveryModeToggle from '../common/DeliveryModeToggle';
+import {
+  getTodayIstDateStr,
+  getNowIstTimeStr,
+  formatIstDatePart,
+  formatIstTimePart,
+  formatIstDateDisplay,
+  formatIstTimeDisplay,
+  parseIstToMs,
+  getIstMinuteFloorMs,
+} from '../../utils/istDateTime';
 
 const STEPS = [
   { id: 1, label: '1. Campaign Details', description: 'Context & dates' },
@@ -25,8 +37,13 @@ export default function CampaignWizard({
   onCancel,
   saving = false,
   orgName = 'PotentPolicy Institute',
+  orgId = null,
+  userId = null,
+  wizardApiRef = null,
 }) {
   const [currentStep, setCurrentStep] = useState(1);
+  const [reachedReview, setReachedReview] = useState(() => Boolean(initialData?.review_completed));
+  const [submitAction, setSubmitAction] = useState(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [validationError, setValidationError] = useState('');
 
@@ -42,17 +59,26 @@ export default function CampaignWizard({
   const [showExitModal, setShowExitModal] = useState(false);
   const isLoadedRef = useRef(false);
 
-  // 1. Details State
+  // 1. Details State (separate IST Date & Time fields, combined as YYYY-MM-DDTHH:mm)
+  const todayIstDate = getTodayIstDateStr();
+  const nowIstTime = getNowIstTimeStr();
+  const nowMinuteFloorMs = getIstMinuteFloorMs();
+  const initOpenDatePart = initialData?.opening_date ? formatIstDatePart(initialData.opening_date) : '';
+  const initOpenTimePart = initialData?.opening_date ? formatIstTimePart(initialData.opening_date) : '';
+  const initCloseDatePart = initialData?.closing_date ? formatIstDatePart(initialData.closing_date) : '';
+  const initCloseTimePart = initialData?.closing_date ? formatIstTimePart(initialData.closing_date) : '';
+  const initOpenVal = initOpenDatePart && initOpenTimePart ? `${initOpenDatePart}T${initOpenTimePart}` : '';
   const [title, setTitle] = useState(initialData?.title || '');
   const [description, setDescription] = useState(initialData?.description || '');
   const [objectives, setObjectives] = useState(initialData?.objectives || '');
   const [additionalInstructions, setAdditionalInstructions] = useState(initialData?.additional_instructions || initialData?.additionalInstructions || '');
-  const [openingDate, setOpeningDate] = useState(
-    initialData?.opening_date ? new Date(initialData.opening_date).toISOString().split('T')[0] : ''
-  );
-  const [closingDate, setClosingDate] = useState(
-    initialData?.closing_date ? new Date(initialData.closing_date).toISOString().split('T')[0] : ''
-  );
+  const [openDatePart, setOpenDatePart] = useState(initOpenDatePart);
+  const [openTimePart, setOpenTimePart] = useState(initOpenTimePart);
+  const [closeDatePart, setCloseDatePart] = useState(initCloseDatePart);
+  const [closeTimePart, setCloseTimePart] = useState(initCloseTimePart);
+  const [startNowPinned, setStartNowPinned] = useState(false);
+  const openingDate = openDatePart && openTimePart ? `${openDatePart}T${openTimePart}` : '';
+  const closingDate = closeDatePart && closeTimePart ? `${closeDatePart}T${closeTimePart}` : '';
 
   // 2. Questions State (default 1 open-ended question)
   const [questions, setQuestions] = useState(() => {
@@ -87,9 +113,30 @@ export default function CampaignWizard({
   // 3. Stakeholder Selection State
   const [selectedStakeholderIds, setSelectedStakeholderIds] = useState(() => {
     if (initialData?.participants && Array.isArray(initialData.participants)) {
-      return initialData.participants.map(p => p.id || p.stakeholder_id);
+      return Array.from(
+        new Set(
+          initialData.participants
+            .filter(p => p.directory_stakeholder_id !== null && p.is_active !== false && p.is_active !== 'false')
+            .map(p => p.directory_stakeholder_id || p.stakeholder_id || p.id)
+            .filter(Boolean)
+        )
+      );
     }
     return [];
+  });
+
+  // Per-campaign stakeholder email delivery mode overrides ('POTENTMAIL' | 'BOTH')
+  const [participantDeliveryModes, setParticipantDeliveryModes] = useState(() => {
+    const map = {};
+    if (initialData?.participants && Array.isArray(initialData.participants)) {
+      initialData.participants.forEach(p => {
+        const sid = p.directory_stakeholder_id || p.stakeholder_id || p.id;
+        if (sid && p.delivery_mode) {
+          map[sid] = String(p.delivery_mode).toUpperCase() === 'BOTH' ? 'BOTH' : 'POTENTMAIL';
+        }
+      });
+    }
+    return map;
   });
 
   const [shSearch, setShSearch] = useState('');
@@ -141,6 +188,17 @@ export default function CampaignWizard({
     });
   }, [activeStakeholders, selectedStakeholderIds, shSearch, shDeptFilter, shDesigFilter, shCategoryFilter, shViewMode]);
 
+  const activeStakeholderIdSet = useMemo(() => {
+    return new Set(activeStakeholders.map(s => s.id));
+  }, [activeStakeholders]);
+
+  const activeSelectedIds = useMemo(() => {
+    if (activeStakeholders.length > 0) {
+      return selectedStakeholderIds.filter(id => activeStakeholderIdSet.has(id));
+    }
+    return selectedStakeholderIds;
+  }, [activeStakeholders.length, activeStakeholderIdSet, selectedStakeholderIds]);
+
   // Derived Review Cohort Summaries & Pre-flight validations
   const selectedStakeholders = useMemo(() => {
     return activeStakeholders.filter(s => selectedStakeholderIds.includes(s.id));
@@ -165,10 +223,63 @@ export default function CampaignWizard({
   }, [selectedStakeholders]);
 
   const isTitleValid = Boolean(title && title.trim());
-  const isDatesValid = Boolean(openingDate && closingDate && new Date(closingDate) >= new Date(openingDate));
+  const openMsCheck = parseIstToMs(openingDate, false);
+  const closeMsCheck = parseIstToMs(closingDate, true);
+  const isUnchangedInitOpenToday = Boolean(
+    initialData?.id && initOpenVal && openingDate === initOpenVal && openDatePart >= todayIstDate
+  );
+  const effectiveOpenMs =
+    startNowPinned && !Number.isNaN(openMsCheck)
+      ? Math.max(openMsCheck, nowMinuteFloorMs)
+      : openMsCheck;
+  const displayedOpeningDate =
+    startNowPinned && !Number.isNaN(openMsCheck) && openMsCheck < nowMinuteFloorMs
+      ? `${todayIstDate}T${nowIstTime}`
+      : openingDate;
+  const isOpenValid = Boolean(
+    openingDate &&
+    !Number.isNaN(openMsCheck) &&
+    (isUnchangedInitOpenToday || effectiveOpenMs >= nowMinuteFloorMs)
+  );
+  const isDatesValid = Boolean(
+    isOpenValid &&
+    closingDate &&
+    !Number.isNaN(closeMsCheck) &&
+    closeMsCheck >= nowMinuteFloorMs &&
+    closeMsCheck > (isUnchangedInitOpenToday ? openMsCheck : effectiveOpenMs)
+  );
   const isQuestionsValid = Array.isArray(questions) && questions.length > 0 && questions.every(q => q.questionText && q.questionText.trim());
-  const isStakeholdersValid = selectedStakeholderIds.length > 0;
+  const isStakeholdersValid = activeSelectedIds.length > 0;
   const isReadyToPublish = isTitleValid && isDatesValid && isQuestionsValid && isStakeholdersValid;
+  const isFutureScheduled = Boolean(
+    !startNowPinned && isDatesValid && !Number.isNaN(openMsCheck) && openMsCheck > nowMinuteFloorMs
+  );
+
+  const getEffectiveDeliveryMode = stakeholder => {
+    const sid = stakeholder?.id;
+    const override = sid !== undefined ? participantDeliveryModes[sid] : undefined;
+    const raw = override ?? stakeholder?.email_delivery_mode ?? 'POTENTMAIL';
+    return String(raw).toUpperCase() === 'BOTH' ? 'BOTH' : 'POTENTMAIL';
+  };
+
+  const handleStakeholderDeliveryToggle = (stakeholderId, nextMode) => {
+    setParticipantDeliveryModes(prev => ({
+      ...prev,
+      [stakeholderId]: nextMode === 'BOTH' ? 'BOTH' : 'POTENTMAIL',
+    }));
+  };
+
+  const selectedDeliveryCounts = useMemo(() => {
+    let potentOnly = 0;
+    let bothCount = 0;
+    selectedStakeholders.forEach(s => {
+      const override = participantDeliveryModes[s.id];
+      const raw = override ?? s.email_delivery_mode ?? 'POTENTMAIL';
+      if (String(raw).toUpperCase() === 'BOTH') bothCount += 1;
+      else potentOnly += 1;
+    });
+    return { potentOnly, bothCount };
+  }, [selectedStakeholders, participantDeliveryModes]);
 
   // Stakeholder Selection Handlers
   const toggleStakeholder = id => {
@@ -197,7 +308,9 @@ export default function CampaignWizard({
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          const hasSavedData = Boolean(
+          const sameOrg = !orgId || !parsed.ownerOrgId || parsed.ownerOrgId === orgId;
+          const sameUser = !userId || !parsed.ownerUserId || parsed.ownerUserId === userId;
+          const hasSavedData = sameOrg && sameUser && Boolean(
             (parsed.title && parsed.title.trim()) ||
             (parsed.description && parsed.description.trim()) ||
             (parsed.objectives && parsed.objectives.trim()) ||
@@ -213,11 +326,30 @@ export default function CampaignWizard({
             if (parsed.description !== undefined) setDescription(parsed.description);
             if (parsed.objectives !== undefined) setObjectives(parsed.objectives);
             if (parsed.additionalInstructions !== undefined) setAdditionalInstructions(parsed.additionalInstructions);
-            if (parsed.openingDate !== undefined) setOpeningDate(parsed.openingDate);
-            if (parsed.closingDate !== undefined) setClosingDate(parsed.closingDate);
+            const allowRestoredDates = !(initialData && !initialData.opening_date && !initialData.closing_date);
+            if (allowRestoredDates) {
+              const pOpenMs = parsed.openingDate ? parseIstToMs(parsed.openingDate, false) : NaN;
+              const pCloseMs = parsed.closingDate ? parseIstToMs(parsed.closingDate, true) : NaN;
+              if (parsed.startNowPinned) {
+                setStartNowPinned(true);
+                setOpenDatePart(todayIstDate);
+                setOpenTimePart(nowIstTime);
+              } else if (parsed.openingDate && !Number.isNaN(pOpenMs) && (pOpenMs >= nowMinuteFloorMs || parsed.openingDate === initOpenVal)) {
+                setOpenDatePart(formatIstDatePart(parsed.openingDate));
+                setOpenTimePart(formatIstTimePart(parsed.openingDate));
+              }
+              if (parsed.closingDate && !Number.isNaN(pCloseMs) && pCloseMs >= nowMinuteFloorMs) {
+                setCloseDatePart(formatIstDatePart(parsed.closingDate));
+                setCloseTimePart(formatIstTimePart(parsed.closingDate));
+              }
+            }
             if (Array.isArray(parsed.questions) && parsed.questions.length > 0) setQuestions(parsed.questions);
             if (Array.isArray(parsed.selectedStakeholderIds)) setSelectedStakeholderIds(parsed.selectedStakeholderIds);
+            if (parsed.participantDeliveryModes && typeof parsed.participantDeliveryModes === 'object') {
+              setParticipantDeliveryModes(parsed.participantDeliveryModes);
+            }
             if (parsed.currentStep >= 1 && parsed.currentStep <= 4) setCurrentStep(parsed.currentStep);
+            if (parsed.reachedReview || parsed.currentStep === 4) setReachedReview(true);
 
             setLastSavedAt(parsed.savedAt || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
             setHasDraft(true);
@@ -230,7 +362,14 @@ export default function CampaignWizard({
     } finally {
       isLoadedRef.current = true;
     }
-  }, [DRAFT_KEY]);
+  }, [DRAFT_KEY, orgId, userId]);
+
+  // Track once the user visits Step 4 (Review & Publish)
+  useEffect(() => {
+    if (currentStep === 4 && !reachedReview) {
+      setReachedReview(true);
+    }
+  }, [currentStep, reachedReview]);
 
   // Real-time debounced auto-save to localStorage
   useEffect(() => {
@@ -261,10 +400,15 @@ export default function CampaignWizard({
           additionalInstructions,
           openingDate,
           closingDate,
+          startNowPinned,
           questions,
           selectedStakeholderIds,
+          participantDeliveryModes,
           currentStep,
+          reachedReview: Boolean(reachedReview || currentStep === 4),
           savedAt: timeStr,
+          ownerOrgId: orgId || null,
+          ownerUserId: userId || null,
         };
         localStorage.setItem(DRAFT_KEY, JSON.stringify(snapshot));
         setLastSavedAt(timeStr);
@@ -277,6 +421,8 @@ export default function CampaignWizard({
     return () => clearTimeout(timer);
   }, [
     DRAFT_KEY,
+    orgId,
+    userId,
     title,
     description,
     objectives,
@@ -285,11 +431,40 @@ export default function CampaignWizard({
     closingDate,
     questions,
     selectedStakeholderIds,
-    currentStep
+    participantDeliveryModes,
+    startNowPinned,
+    currentStep,
+    reachedReview
   ]);
 
+  const hasCurrentUnsavedContent = Boolean(
+    initialData ||
+    hasDraft ||
+    title.trim() ||
+    description.trim() ||
+    objectives.trim() ||
+    additionalInstructions.trim() ||
+    openingDate ||
+    closingDate ||
+    selectedStakeholderIds.length > 0 ||
+    questions.length > 1 ||
+    (questions[0] && questions[0].questionText.trim())
+  );
+
+  // Browser tab-close / refresh protection while creating or editing a campaign
+  useEffect(() => {
+    const handleBeforeUnload = e => {
+      if (hasCurrentUnsavedContent) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasCurrentUnsavedContent]);
+
   // Discard changes & clear draft handler
-  const handleDiscardChanges = () => {
+  const handleDiscardChanges = (shouldExit = true) => {
     try {
       localStorage.removeItem(DRAFT_KEY);
     } catch (e) {}
@@ -299,6 +474,8 @@ export default function CampaignWizard({
     setHasDraft(false);
     setLastSavedAt(null);
     setDraftRestoredNotice(false);
+    setValidationError('');
+    setStartNowPinned(false);
 
     if (initialData) {
       // Revert to saved campaign in database
@@ -306,12 +483,10 @@ export default function CampaignWizard({
       setDescription(initialData.description || '');
       setObjectives(initialData.objectives || '');
       setAdditionalInstructions(initialData.additional_instructions || initialData.additionalInstructions || '');
-      setOpeningDate(
-        initialData.opening_date ? new Date(initialData.opening_date).toISOString().split('T')[0] : ''
-      );
-      setClosingDate(
-        initialData.closing_date ? new Date(initialData.closing_date).toISOString().split('T')[0] : ''
-      );
+      setOpenDatePart(initOpenDatePart);
+      setOpenTimePart(initOpenTimePart);
+      setCloseDatePart(initCloseDatePart);
+      setCloseTimePart(initCloseTimePart);
       if (initialData.questions && Array.isArray(initialData.questions) && initialData.questions.length > 0) {
         setQuestions(
           initialData.questions.map((q, idx) => ({
@@ -346,19 +521,42 @@ export default function CampaignWizard({
         ]);
       }
       if (initialData.participants && Array.isArray(initialData.participants)) {
-        setSelectedStakeholderIds(initialData.participants.map(p => p.id || p.stakeholder_id));
+        setSelectedStakeholderIds(
+          Array.from(
+            new Set(
+              initialData.participants
+                .filter(p => p.directory_stakeholder_id !== null && p.is_active !== false && p.is_active !== 'false')
+                .map(p => p.directory_stakeholder_id || p.stakeholder_id || p.id)
+                .filter(Boolean)
+            )
+          )
+        );
       } else {
         setSelectedStakeholderIds([]);
       }
+      const restoredModes = {};
+      if (initialData.participants && Array.isArray(initialData.participants)) {
+        initialData.participants.forEach(p => {
+          const sid = p.directory_stakeholder_id || p.stakeholder_id || p.id;
+          if (sid && p.delivery_mode) {
+            restoredModes[sid] = String(p.delivery_mode).toUpperCase() === 'BOTH' ? 'BOTH' : 'POTENTMAIL';
+          }
+        });
+      }
+      setParticipantDeliveryModes(restoredModes);
       setCurrentStep(1);
+      setReachedReview(Boolean(initialData.review_completed));
+      if (shouldExit && onCancel) onCancel();
     } else {
       // New campaign: reset to blank and exit wizard back to dashboard
       setTitle('');
       setDescription('');
       setObjectives('');
       setAdditionalInstructions('');
-      setOpeningDate('');
-      setClosingDate('');
+      setOpenDatePart('');
+      setOpenTimePart('');
+      setCloseDatePart('');
+      setCloseTimePart('');
       setQuestions([
         {
           id: 1,
@@ -373,7 +571,9 @@ export default function CampaignWizard({
         },
       ]);
       setSelectedStakeholderIds([]);
+      setParticipantDeliveryModes({});
       setCurrentStep(1);
+      setReachedReview(false);
       if (onCancel) onCancel();
     }
   };
@@ -396,18 +596,44 @@ export default function CampaignWizard({
       setValidationError('Campaign Description is required.');
       return false;
     }
-    if (!openingDate) {
-      setValidationError('Start / Opening Date is required.');
+    if (!openDatePart) {
+      setValidationError('Opening Date is required.');
       return false;
     }
-    if (!closingDate) {
-      setValidationError('End / Closing Date is required.');
+    if (!openTimePart) {
+      setValidationError('Opening Time is required.');
       return false;
     }
-    const openD = new Date(openingDate);
-    const closeD = new Date(closingDate);
-    if (closeD < openD) {
-      setValidationError('End / Closing Date must not be earlier than Start / Opening Date.');
+    if (!closeDatePart) {
+      setValidationError('Closing Date is required.');
+      return false;
+    }
+    if (!closeTimePart) {
+      setValidationError('Closing Time is required.');
+      return false;
+    }
+    let effectiveOpenDate = openingDate;
+    let openMs = parseIstToMs(effectiveOpenDate, false);
+    const closeMs = parseIstToMs(closingDate, true);
+    const floorMs = getIstMinuteFloorMs();
+    if (startNowPinned && !Number.isNaN(openMs) && openMs < floorMs) {
+      const freshDate = getTodayIstDateStr();
+      const freshTime = getNowIstTimeStr();
+      effectiveOpenDate = `${freshDate}T${freshTime}`;
+      openMs = parseIstToMs(effectiveOpenDate, false);
+      setOpenDatePart(freshDate);
+      setOpenTimePart(freshTime);
+    }
+    if ((Number.isNaN(openMs) || openMs < floorMs) && !isUnchangedInitOpenToday) {
+      setValidationError('Start / Opening Date & Time must be now or in the future. Past date/time cannot be assigned.');
+      return false;
+    }
+    if (Number.isNaN(closeMs) || closeMs < floorMs) {
+      setValidationError('End / Closing Date & Time must be in the future. Past date/time cannot be assigned.');
+      return false;
+    }
+    if (closeMs <= openMs) {
+      setValidationError('End / Closing Date & Time must be later than Start / Opening Date & Time.');
       return false;
     }
     setValidationError('');
@@ -468,13 +694,27 @@ export default function CampaignWizard({
   };
 
   // Payload generator
-  const getPayload = () => ({
-    title: title.trim(),
-    description: description.trim(),
-    objectives: objectives.trim(),
-    additionalInstructions: additionalInstructions.trim(),
-    openingDate,
-    closingDate,
+  const getPayload = () => {
+    let payloadOpeningDate = openingDate;
+    if (startNowPinned && payloadOpeningDate) {
+      const openMs = parseIstToMs(payloadOpeningDate, false);
+      const floorMs = getIstMinuteFloorMs();
+      if (!Number.isNaN(openMs) && openMs < floorMs) {
+        const refreshed = `${getTodayIstDateStr()}T${getNowIstTimeStr()}`;
+        const refreshedMs = parseIstToMs(refreshed, false);
+        const closeMs = parseIstToMs(closingDate, true);
+        if (Number.isNaN(closeMs) || closeMs > refreshedMs) {
+          payloadOpeningDate = refreshed;
+        }
+      }
+    }
+    return {
+      title: title.trim(),
+      description: description.trim(),
+      objectives: objectives.trim(),
+      additionalInstructions: additionalInstructions.trim(),
+      openingDate: payloadOpeningDate,
+      closingDate,
     questions: questions.map((q, idx) => ({
       questionText: q.questionText.trim(),
       questionType: q.questionType || 'TEXT',
@@ -485,8 +725,34 @@ export default function CampaignWizard({
       minLength: Number(q.minLength) || 5,
       maxLength: Number(q.maxLength) || 2000,
     })),
-    stakeholderIds: selectedStakeholderIds,
-  });
+    stakeholderIds: activeSelectedIds,
+    participantDeliveryModes: activeSelectedIds.reduce((acc, sid) => {
+      const sh = activeStakeholders.find(item => item.id === sid);
+      acc[sid] = getEffectiveDeliveryMode(sh || { id: sid });
+      return acc;
+    }, {}),
+    reviewCompleted: Boolean(reachedReview || currentStep === 4),
+  };
+  };
+
+  useImperativeHandle(wizardApiRef, () => ({
+    hasUnsavedChanges: () => hasCurrentUnsavedContent,
+    getDraftPayload: () => getPayload(),
+    getDraftKey: () => DRAFT_KEY,
+    clearLocalDraft: () => {
+      try {
+        localStorage.removeItem(DRAFT_KEY);
+      } catch {}
+      setHasDraft(false);
+    },
+    focusTitleForDraft: () => {
+      setValidationError('Campaign Title is required to save as Draft.');
+      setCurrentStep(1);
+    },
+  }));
+
+  const isSavingDraft = Boolean(saving && submitAction === 'draft');
+  const isPublishing = Boolean(saving && submitAction === 'publish');
 
   const handleSaveDraftClick = () => {
     if (!title.trim()) {
@@ -495,6 +761,7 @@ export default function CampaignWizard({
       return;
     }
     setValidationError('');
+    setSubmitAction('draft');
     try {
       localStorage.removeItem(DRAFT_KEY);
     } catch (e) {}
@@ -511,12 +778,13 @@ export default function CampaignWizard({
       setCurrentStep(2);
       return;
     }
-    if (selectedStakeholderIds.length === 0) {
+    if (activeSelectedIds.length === 0) {
       setValidationError('Cannot publish campaign without selecting at least one active stakeholder.');
       setCurrentStep(3);
       return;
     }
     setValidationError('');
+    setSubmitAction('publish');
     try {
       localStorage.removeItem(DRAFT_KEY);
     } catch (e) {}
@@ -529,7 +797,7 @@ export default function CampaignWizard({
     description,
     objectives,
     additionalInstructions,
-    openingDate,
+    openingDate: displayedOpeningDate,
     closingDate,
   };
 
@@ -580,7 +848,7 @@ export default function CampaignWizard({
             disabled={saving}
             onClick={handleSaveDraftClick}
           >
-            <Save size={14} /> Save as Draft
+            <Save size={14} /> {isSavingDraft ? 'Saving Draft...' : 'Save as Draft'}
           </button>
         </div>
       </div>
@@ -648,7 +916,12 @@ export default function CampaignWizard({
             <div
               key={st.id}
               onClick={() => {
-                if (st.id < currentStep || (st.id === 2 && validateStep1()) || (st.id === 3 && validateStep1() && validateStep2())) {
+                if (
+                  st.id < currentStep ||
+                  (st.id === 2 && validateStep1()) ||
+                  (st.id === 3 && validateStep1() && validateStep2()) ||
+                  (st.id === 4 && (currentStep === 3 || reachedReview) && validateStep1() && validateStep2())
+                ) {
                   setCurrentStep(st.id);
                   setValidationError('');
                 }
@@ -696,8 +969,12 @@ export default function CampaignWizard({
       {/* Validation Alert */}
       {validationError && (
         <div
+          role="alert"
           style={{
-            background: 'rgba(239, 68, 68, 0.08)',
+            position: 'sticky',
+            top: '76px',
+            zIndex: 35,
+            background: 'linear-gradient(rgba(239, 68, 68, 0.12), rgba(239, 68, 68, 0.12)), var(--bg-card)',
             border: '1px solid var(--sentiment-negative)',
             color: 'var(--sentiment-negative)',
             padding: '0.75rem 1rem',
@@ -705,12 +982,33 @@ export default function CampaignWizard({
             marginBottom: '1.25rem',
             display: 'flex',
             alignItems: 'center',
+            justifyContent: 'space-between',
             gap: '0.6rem',
             fontSize: '0.85rem',
+            fontWeight: 500,
+            boxShadow: '0 6px 18px rgba(220, 38, 38, 0.14)',
           }}
         >
-          <AlertCircle size={16} />
-          <span>{validationError}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+            <AlertCircle size={16} style={{ flexShrink: 0 }} />
+            <span>{validationError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setValidationError('')}
+            aria-label="Dismiss validation error"
+            style={{
+              background: 'none',
+              border: 'none',
+              color: 'var(--sentiment-negative)',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              padding: '0.15rem',
+              flexShrink: 0,
+            }}
+          >
+            <X size={15} />
+          </button>
         </div>
       )}
 
@@ -754,32 +1052,135 @@ export default function CampaignWizard({
             />
           </div>
 
-          <div className="dash-form-grid" style={{ marginBottom: '1.15rem' }}>
-            <div>
-              <label className="dash-label">Start / Opening Date *</label>
-              <input
-                type="date"
-                required
-                className="dash-input"
-                value={openingDate}
-                onChange={e => {
-                  setOpeningDate(e.target.value);
-                  if (validationError) setValidationError('');
-                }}
-              />
+          <div className="dash-form-grid" style={{ marginBottom: '1.15rem', gap: '1rem' }}>
+            <div
+              style={{
+                background: 'var(--bg-secondary)',
+                border: '1px solid var(--border-color)',
+                borderRadius: '10px',
+                padding: '0.85rem 0.95rem',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+                <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  Opening Schedule *
+                </span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 1fr', gap: '0.6rem' }}>
+                <div>
+                  <label className="dash-label" style={{ fontSize: '0.74rem' }}>Start Date</label>
+                  <input
+                    type="date"
+                    required
+                    min={todayIstDate}
+                    className="dash-input"
+                    value={openDatePart}
+                    onChange={e => {
+                      const nextDate = e.target.value;
+                      setOpenDatePart(nextDate);
+                      setStartNowPinned(false);
+                      if (closeDatePart && nextDate && closeDatePart < nextDate) {
+                        setCloseDatePart('');
+                      }
+                      if (validationError) setValidationError('');
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="dash-label" style={{ fontSize: '0.74rem' }}>Start Time</label>
+                  <IstTimePicker
+                    required
+                    minTime={openDatePart === todayIstDate ? nowIstTime : undefined}
+                    value={openTimePart}
+                    onChange={nextVal => {
+                      setOpenTimePart(nextVal);
+                      setStartNowPinned(false);
+                      if (validationError) setValidationError('');
+                    }}
+                  />
+                </div>
+              </div>
+              <div style={{ marginTop: '0.5rem' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const curDate = getTodayIstDateStr();
+                    const curTime = getNowIstTimeStr();
+                    setOpenDatePart(curDate);
+                    setOpenTimePart(curTime);
+                    setStartNowPinned(true);
+                    if (closeDatePart && closeDatePart < curDate) {
+                      setCloseDatePart('');
+                    }
+                    if (validationError) setValidationError('');
+                  }}
+                  title="Select today's date and the current time"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    color: 'var(--brand-accent)',
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Clock size={12} />
+                  <span>Set to the current time</span>
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="dash-label">End / Closing Date *</label>
-              <input
-                type="date"
-                required
-                className="dash-input"
-                value={closingDate}
-                onChange={e => {
-                  setClosingDate(e.target.value);
-                  if (validationError) setValidationError('');
-                }}
-              />
+
+            <div
+              style={{
+                background: 'var(--bg-secondary)',
+                border: '1px solid var(--border-color)',
+                borderRadius: '10px',
+                padding: '0.85rem 0.95rem',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+                <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  Closing Schedule *
+                </span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 1fr', gap: '0.6rem' }}>
+                <div>
+                  <label className="dash-label" style={{ fontSize: '0.74rem' }}>End Date</label>
+                  <input
+                    type="date"
+                    required
+                    min={openDatePart && openDatePart > todayIstDate ? openDatePart : todayIstDate}
+                    className="dash-input"
+                    value={closeDatePart}
+                    onChange={e => {
+                      setCloseDatePart(e.target.value);
+                      if (validationError) setValidationError('');
+                    }}
+                  />
+                </div>
+                <div>
+                  <label className="dash-label" style={{ fontSize: '0.74rem' }}>End Time</label>
+                  <IstTimePicker
+                    required
+                    minTime={
+                      closeDatePart === openDatePart && openTimePart
+                        ? openTimePart
+                        : closeDatePart === todayIstDate
+                          ? nowIstTime
+                          : undefined
+                    }
+                    value={closeTimePart}
+                    onChange={nextVal => {
+                      setCloseTimePart(nextVal);
+                      if (validationError) setValidationError('');
+                    }}
+                  />
+                </div>
+              </div>
             </div>
           </div>
 
@@ -880,7 +1281,7 @@ export default function CampaignWizard({
                   borderRadius: '100px',
                 }}
               >
-                {selectedStakeholderIds.length} of {activeStakeholders.length} Selected
+                {activeSelectedIds.length} of {activeStakeholders.length} Selected
               </span>
 
               <button
@@ -888,7 +1289,7 @@ export default function CampaignWizard({
                 className="dash-btn-secondary dash-btn-sm"
                 onClick={() => setShViewMode(m => (m === 'all' ? 'selected_only' : 'all'))}
               >
-                {shViewMode === 'selected_only' ? 'View All Active' : `Review Selected (${selectedStakeholderIds.length})`}
+                {shViewMode === 'selected_only' ? 'View All Active' : `Review Selected (${activeSelectedIds.length})`}
               </button>
             </div>
           </div>
@@ -991,18 +1392,20 @@ export default function CampaignWizard({
                   <th>Department</th>
                   <th>Designation</th>
                   <th>Category</th>
+                  <th>Email Delivery</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredStakeholders.length === 0 ? (
                   <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
                       No active stakeholders match the current filters.
                     </td>
                   </tr>
                 ) : (
                   filteredStakeholders.map(s => {
                     const isSelected = selectedStakeholderIds.includes(s.id);
+                    const deliveryMode = getEffectiveDeliveryMode(s);
                     return (
                       <tr
                         key={s.id}
@@ -1036,6 +1439,17 @@ export default function CampaignWizard({
                           <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
                             {s.category || 'Employee'}
                           </span>
+                        </td>
+                        <td onClick={e => e.stopPropagation()}>
+                          <DeliveryModeToggle
+                            value={deliveryMode}
+                            onChange={nextMode => handleStakeholderDeliveryToggle(s.id, nextMode)}
+                            title={
+                              deliveryMode === 'BOTH'
+                                ? 'Sends consultation invite via PotentMail and real email (campaign-specific)'
+                                : 'Sends consultation invite via PotentMail only (campaign-specific)'
+                            }
+                          />
                         </td>
                       </tr>
                     );
@@ -1112,53 +1526,97 @@ export default function CampaignWizard({
             </div>
 
             {/* Quick Metrics Strip */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                gap: '0.75rem',
-                background: 'var(--bg-card)',
-                padding: '1rem',
-                borderRadius: '9px',
-                border: '1px solid var(--border-color)',
-              }}
-            >
-              <div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block' }}>
+            <div className="wizard-summary-strip">
+              <div style={{ minWidth: 0 }}>
+                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, display: 'block', marginBottom: '0.4rem' }}>
                   Consultation Window
                 </span>
-                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-primary)', marginTop: '0.2rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <Calendar size={13} color="var(--brand-accent)" />
-                  <span>{openingDate || 'TBD'} &rarr; {closingDate || 'TBD'}</span>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.82rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.67rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', width: '44px', flexShrink: 0 }}>
+                      Opens
+                    </span>
+                    {displayedOpeningDate ? (
+                      <>
+                        <span style={{ fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                          {formatIstDateDisplay(displayedOpeningDate)}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: '0.7rem',
+                            fontWeight: 600,
+                            color: 'var(--text-secondary)',
+                            background: 'var(--bg-secondary)',
+                            border: '1px solid var(--border-color)',
+                            borderRadius: '4px',
+                            padding: '1px 6px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {formatIstTimeDisplay(displayedOpeningDate)}
+                        </span>
+                      </>
+                    ) : (
+                      <span style={{ color: 'var(--text-muted)', fontStyle: 'italic' }}>Not set</span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.67rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', width: '44px', flexShrink: 0 }}>
+                      Closes
+                    </span>
+                    {closingDate ? (
+                      <>
+                        <span style={{ fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                          {formatIstDateDisplay(closingDate)}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: '0.7rem',
+                            fontWeight: 600,
+                            color: 'var(--text-secondary)',
+                            background: 'var(--bg-secondary)',
+                            border: '1px solid var(--border-color)',
+                            borderRadius: '4px',
+                            padding: '1px 6px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {formatIstTimeDisplay(closingDate)}
+                        </span>
+                      </>
+                    ) : (
+                      <span style={{ color: 'var(--text-muted)', fontStyle: 'italic' }}>Not set</span>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              <div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block' }}>
+              <div style={{ minWidth: 0 }}>
+                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, display: 'block', marginBottom: '0.4rem' }}>
                   Feedback Questions
                 </span>
-                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-primary)', marginTop: '0.2rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <FileText size={13} color="var(--brand-accent)" />
+                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <FileText size={14} color="var(--brand-accent)" style={{ flexShrink: 0 }} />
                   <span>{questions.length} Question{questions.length !== 1 ? 's' : ''}</span>
                 </div>
               </div>
 
-              <div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block' }}>
+              <div style={{ minWidth: 0 }}>
+                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, display: 'block', marginBottom: '0.4rem' }}>
                   Target Stakeholders
                 </span>
-                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: selectedStakeholderIds.length > 0 ? 'var(--text-primary)' : 'var(--sentiment-negative)', marginTop: '0.2rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <Users size={13} color={selectedStakeholderIds.length > 0 ? 'var(--brand-accent)' : 'var(--sentiment-negative)'} />
-                  <span>{selectedStakeholderIds.length} Stakeholder{selectedStakeholderIds.length !== 1 ? 's' : ''}</span>
+                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: activeSelectedIds.length > 0 ? 'var(--text-primary)' : 'var(--sentiment-negative)', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <Users size={14} color={activeSelectedIds.length > 0 ? 'var(--brand-accent)' : 'var(--sentiment-negative)'} style={{ flexShrink: 0 }} />
+                  <span>{activeSelectedIds.length} Stakeholder{activeSelectedIds.length !== 1 ? 's' : ''}</span>
                 </div>
               </div>
 
-              <div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block' }}>
+              <div style={{ minWidth: 0 }}>
+                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, display: 'block', marginBottom: '0.4rem' }}>
                   Access Security
                 </span>
-                <div style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-primary)', marginTop: '0.2rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <ShieldCheck size={13} color="#16a34a" />
+                <div style={{ fontSize: '0.86rem', fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <ShieldCheck size={14} color="#16a34a" style={{ flexShrink: 0 }} />
                   <span>Unique Tokens &bull; 1-Vote Cap</span>
                 </div>
               </div>
@@ -1420,7 +1878,7 @@ export default function CampaignWizard({
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
               <div>
                 <h4 style={{ margin: 0, fontSize: '0.96rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                  3. Target Stakeholder Cohort ({selectedStakeholderIds.length} Selected)
+                  3. Target Stakeholder Cohort ({activeSelectedIds.length} Selected)
                 </h4>
                 <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
                   Stakeholders from institutional directory who receive secure consultation links
@@ -1436,7 +1894,7 @@ export default function CampaignWizard({
               </button>
             </div>
 
-            {selectedStakeholderIds.length === 0 ? (
+            {activeSelectedIds.length === 0 ? (
               <div
                 style={{
                   background: 'rgba(239, 68, 68, 0.08)',
@@ -1459,6 +1917,34 @@ export default function CampaignWizard({
               <div>
                 {/* Cohort Composition Summary */}
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1rem' }}>
+                  <span
+                    style={{
+                      fontSize: '0.75rem',
+                      padding: '0.25rem 0.6rem',
+                      borderRadius: '6px',
+                      background: 'rgba(15, 23, 42, 0.06)',
+                      border: '1px solid var(--border-color)',
+                      color: 'var(--text-primary)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    PotentMail Only: <strong>{selectedDeliveryCounts.potentOnly}</strong>
+                  </span>
+                  {selectedDeliveryCounts.bothCount > 0 && (
+                    <span
+                      style={{
+                        fontSize: '0.75rem',
+                        padding: '0.25rem 0.6rem',
+                        borderRadius: '6px',
+                        background: 'rgba(16, 185, 129, 0.1)',
+                        border: '1px solid rgba(16, 185, 129, 0.3)',
+                        color: '#15803d',
+                        fontWeight: 600,
+                      }}
+                    >
+                      PotentMail + Real Email: <strong>{selectedDeliveryCounts.bothCount}</strong>
+                    </span>
+                  )}
                   {Object.entries(selectedCategoryCounts).map(([cat, count]) => (
                     <span
                       key={cat}
@@ -1517,9 +2003,20 @@ export default function CampaignWizard({
                           {s.designation || 'Member'} &bull; {s.department || 'General'}
                         </div>
                       </div>
-                      <span className="dash-badge dash-badge--open" style={{ fontSize: '0.66rem', padding: '0.15rem 0.45rem' }}>
-                        {s.category || 'Employee'}
-                      </span>
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.25rem' }}>
+                        <span className="dash-badge dash-badge--open" style={{ fontSize: '0.66rem', padding: '0.15rem 0.45rem' }}>
+                          {s.category || 'Employee'}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: '0.65rem',
+                            fontWeight: 600,
+                            color: getEffectiveDeliveryMode(s) === 'BOTH' ? '#15803d' : 'var(--text-muted)',
+                          }}
+                        >
+                          {getEffectiveDeliveryMode(s) === 'BOTH' ? 'PotentMail + Real' : 'PotentMail'}
+                        </span>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1541,27 +2038,58 @@ export default function CampaignWizard({
               gap: '0.85rem',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap', fontSize: '0.82rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '1.1rem', flexWrap: 'wrap', fontSize: '0.82rem' }}>
               <span style={{ fontWeight: 700, color: 'var(--text-primary)', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
                 <CheckSquare size={15} color="var(--brand-accent)" /> Pre-flight Verification:
               </span>
-              <span style={{ color: isTitleValid ? '#16a34a' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                <CheckCircle2 size={13} /> Title &amp; Context
-              </span>
-              <span style={{ color: isDatesValid ? '#16a34a' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                <CheckCircle2 size={13} /> Dates Defined
-              </span>
-              <span style={{ color: isQuestionsValid ? '#16a34a' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                <CheckCircle2 size={13} /> {questions.length} Question(s)
-              </span>
-              <span style={{ color: isStakeholdersValid ? '#16a34a' : 'var(--sentiment-negative)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+              <button
+                type="button"
+                onClick={() => setCurrentStep(1)}
+                style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: isTitleValid ? '#16a34a' : 'var(--sentiment-negative)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontWeight: isTitleValid ? 500 : 600, fontSize: '0.82rem' }}
+              >
+                {isTitleValid ? <CheckCircle2 size={13} /> : <AlertCircle size={13} />} Title &amp; Context
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrentStep(1)}
+                title={!isDatesValid ? 'Click to update schedule dates in Step 1' : undefined}
+                style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: isDatesValid ? '#16a34a' : 'var(--sentiment-negative)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontWeight: isDatesValid ? 500 : 600, fontSize: '0.82rem' }}
+              >
+                {isDatesValid ? <CheckCircle2 size={13} /> : <AlertCircle size={13} />} Dates Defined
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrentStep(2)}
+                style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: isQuestionsValid ? '#16a34a' : 'var(--sentiment-negative)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontWeight: isQuestionsValid ? 500 : 600, fontSize: '0.82rem' }}
+              >
+                {isQuestionsValid ? <CheckCircle2 size={13} /> : <AlertCircle size={13} />} {questions.length} Question(s)
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrentStep(3)}
+                style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: isStakeholdersValid ? '#16a34a' : 'var(--sentiment-negative)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontWeight: isStakeholdersValid ? 500 : 600, fontSize: '0.82rem' }}
+              >
                 {isStakeholdersValid ? <CheckCircle2 size={13} /> : <AlertCircle size={13} />}
-                {selectedStakeholderIds.length} Stakeholder(s)
-              </span>
+                {activeSelectedIds.length} Stakeholder(s)
+              </button>
             </div>
 
-            <span style={{ fontSize: '0.78rem', color: isReadyToPublish ? '#16a34a' : 'var(--text-muted)', fontWeight: 600 }}>
-              {isReadyToPublish ? 'All systems ready for launch' : 'Can be saved as Draft'}
+            <span
+              style={{
+                fontSize: '0.78rem',
+                color: !isReadyToPublish ? 'var(--sentiment-negative)' : isFutureScheduled ? '#0369a1' : '#16a34a',
+                fontWeight: 600,
+              }}
+            >
+              {isReadyToPublish
+                ? isFutureScheduled
+                  ? 'Future start scheduled — stays Draft until opening time'
+                  : 'All systems ready for launch'
+                : !isDatesValid
+                  ? 'Update schedule dates to publish (Can save Draft)'
+                  : !isStakeholdersValid
+                    ? 'Select at least 1 stakeholder to publish'
+                    : 'Complete required fields to publish'}
             </span>
           </div>
 
@@ -1598,7 +2126,7 @@ export default function CampaignWizard({
                 onClick={handleSaveDraftClick}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
               >
-                <Save size={14} /> Save as Draft
+                <Save size={14} /> {isSavingDraft ? 'Saving Draft...' : 'Save as Draft'}
               </button>
               <button
                 type="button"
@@ -1606,9 +2134,26 @@ export default function CampaignWizard({
                 disabled={saving || !isReadyToPublish}
                 onClick={handlePublishClick}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', padding: '0.65rem 1.4rem' }}
-                title={!isReadyToPublish ? 'Select at least one stakeholder and complete required fields to publish' : undefined}
+                title={
+                  !isReadyToPublish
+                    ? !isDatesValid
+                      ? 'Schedule start/end date & time in Step 1 must be valid and in the future to publish'
+                      : !isStakeholdersValid
+                        ? 'Select at least one active stakeholder in Step 3 to publish'
+                        : 'Complete campaign title, description, and questions to publish'
+                    : isFutureScheduled
+                      ? 'Save as scheduled Draft; activates & sends invites automatically at opening time'
+                      : undefined
+                }
               >
-                <Send size={14} /> {saving ? 'Publishing...' : 'Publish Consultation Campaign'}
+                {isFutureScheduled ? <Clock size={14} /> : <Send size={14} />}
+                {isPublishing
+                  ? isFutureScheduled
+                    ? 'Scheduling...'
+                    : 'Publishing...'
+                  : isFutureScheduled
+                    ? 'Schedule Consultation Launch'
+                    : 'Publish Consultation Campaign'}
               </button>
             </div>
           </div>
@@ -1674,7 +2219,7 @@ export default function CampaignWizard({
                 type="button"
                 className="dash-btn-primary"
                 style={{ background: '#ef4444', borderColor: '#ef4444', color: '#fff' }}
-                onClick={handleDiscardChanges}
+                onClick={() => handleDiscardChanges(false)}
               >
                 <Trash2 size={14} /> Discard Changes
               </button>
@@ -1734,7 +2279,7 @@ export default function CampaignWizard({
                 style={{ color: '#ef4444' }}
                 onClick={() => {
                   setShowExitModal(false);
-                  handleDiscardChanges();
+                  handleDiscardChanges(true);
                 }}
               >
                 Discard &amp; Exit
@@ -1744,7 +2289,7 @@ export default function CampaignWizard({
                 className="dash-btn-primary"
                 onClick={() => {
                   setShowExitModal(false);
-                  onCancel();
+                  handleSaveDraftClick();
                 }}
               >
                 Save Draft &amp; Exit
@@ -1752,6 +2297,103 @@ export default function CampaignWizard({
             </div>
           </div>
         </div>,
+        document.body
+      )}
+
+      {/* ── Overlay Loading Screen: Publishing Campaign ── */}
+      {isPublishing && typeof document !== 'undefined' && createPortal(
+        (() => {
+          const bothCount = activeSelectedIds.reduce((cnt, sid) => {
+            const sh = activeStakeholders.find(item => item.id === sid);
+            return cnt + (getEffectiveDeliveryMode(sh || { id: sid }) === 'BOTH' ? 1 : 0);
+          }, 0);
+          return (
+            <div
+              className="dash-modal-backdrop"
+              style={{
+                zIndex: 100000,
+                background: 'rgba(15, 23, 42, 0.58)',
+                backdropFilter: 'blur(4px)',
+              }}
+            >
+              <div
+                className="dash-modal animate-fade-in"
+                style={{
+                  maxWidth: '450px',
+                  textAlign: 'center',
+                  padding: '2.15rem 1.85rem',
+                }}
+              >
+                <div
+                  style={{
+                    width: '60px',
+                    height: '60px',
+                    borderRadius: '50%',
+                    background: 'rgba(234, 88, 12, 0.12)',
+                    color: 'var(--brand-accent)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: '1rem',
+                  }}
+                >
+                  <Loader2 size={30} className="animate-spin" />
+                </div>
+                <h3
+                  className="dash-modal-title"
+                  style={{ margin: '0 0 0.5rem 0', fontSize: '1.2rem' }}
+                >
+                  Publishing Consultation Campaign...
+                </h3>
+                <p
+                  style={{
+                    fontSize: '0.86rem',
+                    color: 'var(--text-secondary)',
+                    lineHeight: 1.55,
+                    margin: '0 0 1rem 0',
+                  }}
+                >
+                  Saving campaign settings and dispatching invitations to{' '}
+                  <strong>{activeSelectedIds.length}</strong> stakeholder
+                  {activeSelectedIds.length === 1 ? '' : 's'} via PotentMail
+                  {bothCount > 0
+                    ? ` and ${bothCount} real email inbox${bothCount === 1 ? '' : 'es'}`
+                    : ''}.
+                </p>
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.5rem',
+                    padding: '0.45rem 0.9rem',
+                    borderRadius: '999px',
+                    background: 'var(--bg-secondary)',
+                    border: '1px solid var(--border-color)',
+                    fontSize: '0.76rem',
+                    fontWeight: 600,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <Send size={13} color="var(--brand-accent)" />
+                  <span>
+                    {activeSelectedIds.length} Stakeholder{activeSelectedIds.length === 1 ? '' : 's'} &middot;{' '}
+                    {questions.length} Question{questions.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <p
+                  style={{
+                    fontSize: '0.75rem',
+                    color: 'var(--text-muted)',
+                    marginTop: '0.9rem',
+                    marginBottom: 0,
+                  }}
+                >
+                  Please wait and do not close or refresh this page.
+                </p>
+              </div>
+            </div>
+          );
+        })(),
         document.body
       )}
     </div>

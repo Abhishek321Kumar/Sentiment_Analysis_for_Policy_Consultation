@@ -2,11 +2,25 @@ import express from 'express';
 import db from '../db.js';
 import authMiddleware from '../middleware/auth.js';
 import participateRateLimiter from '../middleware/rateLimiter.js';
+import cryptoUtils from '../utils/crypto.js';
+import emailUtils from '../utils/email.js';
 import nlp from '../utils/nlp.js';
+import {
+  autoCompleteExpiredCampaigns,
+  parseIstDateTime,
+  formatIstDateTime,
+} from '../utils/campaignLifecycle.js';
 
 const router = express.Router();
 
 const GENERIC_ENTRY_ERROR = 'Invalid campaign code, campaign is not active, or your email is not on the invited participant list.';
+
+function isWithinConsultationWindow(openingDate, closingDate) {
+  const closingEnd = parseIstDateTime(closingDate, true);
+  if (!closingEnd) return false;
+  const nowMs = Date.now();
+  return nowMs <= closingEnd.getTime();
+}
 
 // Helper to sanitise comment text
 function sanitiseText(str) {
@@ -29,14 +43,19 @@ router.get('/token/:token', async (req, res) => {
     const partRes = await db.query(
       `SELECT cp.id as participation_id, cp.campaign_id, cp.stakeholder_id,
               cp.submission_status, cp.submitted_at, cp.invitation_status,
-              c.title, c.description, c.objectives, c.additional_instructions, c.status,
+              c.campaign_code, c.title, c.description, c.objectives, c.additional_instructions, c.status,
               c.opening_date, c.closing_date, c.organisation_id,
               o.name as organisation_name,
-              s.first_name, s.last_name, s.email, s.department, s.designation, s.category
+              COALESCE(s.first_name, cp.snapshot_first_name, 'Deleted') as first_name,
+              COALESCE(s.last_name, cp.snapshot_last_name, 'Stakeholder') as last_name,
+              COALESCE(s.email, cp.snapshot_email, '') as email,
+              COALESCE(s.department, cp.snapshot_department, 'General') as department,
+              COALESCE(s.designation, cp.snapshot_designation, 'Member') as designation,
+              COALESCE(s.category, cp.snapshot_category, 'Stakeholder') as category
        FROM campaign_participants cp
        JOIN campaigns c ON cp.campaign_id = c.id
        JOIN organisations o ON c.organisation_id = o.id
-       JOIN stakeholders s ON cp.stakeholder_id = s.id
+       LEFT JOIN stakeholders s ON cp.stakeholder_id = s.id
        WHERE cp.invitation_token = $1`,
       [token]
     );
@@ -56,20 +75,38 @@ router.get('/token/:token', async (req, res) => {
       return res.status(400).json({ error: 'This consultation campaign is in draft mode and has not yet been published.', status: 'DRAFT' });
     }
 
-    const now = new Date();
-    const closingDate = new Date(row.closing_date);
-    closingDate.setHours(23, 59, 59, 999);
-    if (row.status === 'CLOSED' || now < new Date(row.opening_date) || now > closingDate) {
+    if (row.status === 'CLOSED' || !isWithinConsultationWindow(row.opening_date, row.closing_date)) {
+      const openingStart = parseIstDateTime(row.opening_date, false);
+      if (row.status === 'OPEN' && openingStart && Date.now() < openingStart.getTime()) {
+        return res.status(400).json({
+          error: `This consultation has not opened yet. Submissions open on ${formatIstDateTime(openingStart)}.`,
+          status: 'SCHEDULED',
+        });
+      }
+      if (row.status === 'OPEN') {
+        await autoCompleteExpiredCampaigns(row.organisation_id);
+      }
       return res.status(400).json({ error: 'This consultation is currently closed and no longer accepting submissions.', status: 'CLOSED' });
     }
 
-    // Check duplicate submission
-    const existingSubmission = await db.query(
-      `SELECT id FROM feedback_submissions WHERE campaign_id = $1 AND stakeholder_id = $2`,
-      [row.campaign_id, row.stakeholder_id]
-    );
+    // Check duplicate submission across feedback_submissions, comments, and participant flags
+    const [existingSubmission, existingComments] = await Promise.all([
+      db.query(
+        `SELECT id FROM feedback_submissions WHERE campaign_id = $1 AND stakeholder_id = $2 LIMIT 1`,
+        [row.campaign_id, row.stakeholder_id]
+      ),
+      db.query(
+        `SELECT id FROM comments WHERE campaign_id = $1 AND stakeholder_id = $2 LIMIT 1`,
+        [row.campaign_id, row.stakeholder_id]
+      ),
+    ]);
 
-    if (row.submission_status === 'SUBMITTED' || row.submitted_at !== null || existingSubmission.rows.length > 0) {
+    if (
+      row.submission_status === 'SUBMITTED' ||
+      row.submitted_at !== null ||
+      existingSubmission.rows.length > 0 ||
+      existingComments.rows.length > 0
+    ) {
       return res.status(409).json({
         error: 'You have already submitted feedback for this consultation. Each stakeholder is permitted one submission.',
         alreadySubmitted: true,
@@ -130,6 +167,7 @@ router.get('/token/:token', async (req, res) => {
       token,
       campaign: {
         id: row.campaign_id,
+        campaignCode: row.campaign_code,
         title: row.title,
         status: row.status,
         description: row.description,
@@ -193,18 +231,31 @@ router.post('/submit/:token', participateRateLimiter, async (req, res) => {
       return res.status(400).json({ error: 'This consultation is not yet open for feedback.' });
     }
 
-    const now = new Date();
-    if (row.status === 'CLOSED' || now < new Date(row.opening_date) || now > new Date(row.closing_date)) {
+    if (row.status === 'CLOSED' || !isWithinConsultationWindow(row.opening_date, row.closing_date)) {
+      if (row.status === 'OPEN') {
+        await autoCompleteExpiredCampaigns(row.organisation_id);
+      }
       return res.status(400).json({ error: 'This consultation is currently closed and no longer accepting submissions.' });
     }
 
-    // Check duplicate submission
-    const existingSubmission = await db.query(
-      `SELECT id FROM feedback_submissions WHERE campaign_id = $1 AND stakeholder_id = $2`,
-      [row.campaign_id, row.stakeholder_id]
-    );
+    // Check duplicate submission across feedback_submissions, comments, and participant flags
+    const [existingSubmission, existingComments] = await Promise.all([
+      db.query(
+        `SELECT id FROM feedback_submissions WHERE campaign_id = $1 AND stakeholder_id = $2 LIMIT 1`,
+        [row.campaign_id, row.stakeholder_id]
+      ),
+      db.query(
+        `SELECT id FROM comments WHERE campaign_id = $1 AND stakeholder_id = $2 LIMIT 1`,
+        [row.campaign_id, row.stakeholder_id]
+      ),
+    ]);
 
-    if (row.submission_status === 'SUBMITTED' || row.submitted_at !== null || existingSubmission.rows.length > 0) {
+    if (
+      row.submission_status === 'SUBMITTED' ||
+      row.submitted_at !== null ||
+      existingSubmission.rows.length > 0 ||
+      existingComments.rows.length > 0
+    ) {
       return res.status(409).json({
         error: 'You have already submitted feedback for this consultation. Each stakeholder is permitted one submission.',
         alreadySubmitted: true,
@@ -349,10 +400,283 @@ router.post('/submit/:token', participateRateLimiter, async (req, res) => {
   }
 });
 
+/**
+ * Shared validation helper for consultation entry (campaign window, participant match, duplicate check).
+ */
+async function validateStakeholderEntry(cleanCode, cleanEmail) {
+  const campRes = await db.query(
+    `SELECT c.id, c.campaign_code, c.title, c.description, c.objectives, c.additional_instructions,
+            c.status, c.opening_date, c.closing_date, o.name as organisation_name
+     FROM campaigns c
+     LEFT JOIN organisations o ON c.organisation_id = o.id
+     WHERE UPPER(c.campaign_code) = $1 AND c.status = 'OPEN'`,
+    [cleanCode]
+  );
+
+  if (campRes.rows.length === 0) {
+    return { status: 400, payload: { error: GENERIC_ENTRY_ERROR } };
+  }
+
+  const campaign = campRes.rows[0];
+  if (!isWithinConsultationWindow(campaign.opening_date, campaign.closing_date)) {
+    await autoCompleteExpiredCampaigns();
+    return { status: 400, payload: { error: GENERIC_ENTRY_ERROR } };
+  }
+
+  const participantRes = await db.query(
+    `SELECT cp.id as participation_id, cp.invitation_token, cp.submission_status, cp.submitted_at,
+            COALESCE(cp.delivery_mode, s.email_delivery_mode, 'POTENTMAIL') as delivery_mode,
+            s.id as stakeholder_id, s.first_name, s.last_name, s.department, s.designation, s.category
+     FROM campaign_participants cp
+     JOIN stakeholders s ON cp.stakeholder_id = s.id
+     WHERE cp.campaign_id = $1 AND (LOWER(s.email) = $2 OR LOWER(COALESCE(s.alternate_email, '')) = $2)`,
+    [campaign.id, cleanEmail]
+  );
+
+  if (participantRes.rows.length === 0) {
+    return { status: 400, payload: { error: GENERIC_ENTRY_ERROR } };
+  }
+
+  const stakeholder = participantRes.rows[0];
+
+  const [existingSubmission, existingComments] = await Promise.all([
+    db.query(
+      `SELECT id FROM feedback_submissions WHERE campaign_id = $1 AND stakeholder_id = $2 LIMIT 1`,
+      [campaign.id, stakeholder.stakeholder_id]
+    ),
+    db.query(
+      `SELECT id FROM comments WHERE campaign_id = $1 AND stakeholder_id = $2 LIMIT 1`,
+      [campaign.id, stakeholder.stakeholder_id]
+    ),
+  ]);
+
+  if (
+    stakeholder.submission_status === 'SUBMITTED' ||
+    stakeholder.submitted_at !== null ||
+    existingSubmission.rows.length > 0 ||
+    existingComments.rows.length > 0
+  ) {
+    return {
+      status: 409,
+      payload: {
+        error: 'You have already submitted feedback for this consultation. Each stakeholder is permitted one submission.',
+        alreadySubmitted: true,
+        campaign: {
+          id: campaign.id,
+          campaignCode: campaign.campaign_code,
+          title: campaign.title,
+          status: campaign.status,
+          openingDate: campaign.opening_date,
+          closingDate: campaign.closing_date,
+        },
+        stakeholder: {
+          id: stakeholder.stakeholder_id,
+          firstName: stakeholder.first_name,
+          lastName: stakeholder.last_name,
+          email: cleanEmail,
+        },
+      },
+    };
+  }
+
+  return { status: 200, campaign, stakeholder };
+}
+
+async function buildParticipationSession(campaign, stakeholder, cleanEmail) {
+  let invToken = stakeholder.invitation_token;
+  if (!invToken) {
+    invToken = cryptoUtils.generateInvitationToken();
+    await db.query('UPDATE campaign_participants SET invitation_token = $1 WHERE id = $2', [invToken, stakeholder.participation_id]);
+  }
+
+  const participationToken = authMiddleware.generateParticipationToken({
+    campaignId: campaign.id,
+    stakeholderId: stakeholder.stakeholder_id,
+    email: cleanEmail,
+  });
+
+  const questionsRes = await db.query(
+    `SELECT id, question_text, question_order, question_type, is_required, options, min_value, max_value, min_length, max_length
+     FROM campaign_questions
+     WHERE campaign_id = $1
+     ORDER BY question_order ASC`,
+    [campaign.id]
+  );
+
+  const questions = questionsRes.rows.map(q => {
+    let opts = [];
+    try {
+      opts = typeof q.options === 'string' ? JSON.parse(q.options) : (q.options || []);
+    } catch {
+      opts = [];
+    }
+    return {
+      id: q.id,
+      questionText: q.question_text,
+      questionOrder: q.question_order,
+      questionType: (q.question_type || 'TEXT').toUpperCase(),
+      isRequired: q.is_required !== false,
+      options: opts,
+      minValue: q.min_value ?? 1,
+      maxValue: q.max_value ?? 5,
+      minLength: q.min_length,
+      maxLength: q.max_length,
+    };
+  });
+
+  return {
+    token: invToken || participationToken,
+    invitationToken: invToken,
+    jwtToken: participationToken,
+    campaign: {
+      id: campaign.id,
+      campaignCode: campaign.campaign_code,
+      title: campaign.title,
+      description: campaign.description,
+      objectives: campaign.objectives,
+      additionalInstructions: campaign.additional_instructions,
+      organisationName: campaign.organisation_name,
+      openingDate: campaign.opening_date,
+      closingDate: campaign.closing_date,
+    },
+    questions,
+    stakeholder: {
+      id: stakeholder.stakeholder_id,
+      firstName: stakeholder.first_name,
+      lastName: stakeholder.last_name,
+      email: cleanEmail,
+      department: stakeholder.department,
+      designation: stakeholder.designation,
+      category: stakeholder.category,
+    },
+  };
+}
+
+// ── 1a. POST /api/participate/request-otp ──
+// Validates code + stakeholder email and dispatches a 6-digit OTP to their mailbox
+router.post('/request-otp', participateRateLimiter, async (req, res) => {
+  try {
+    const { campaignCode, email } = req.body || {};
+    if (!campaignCode || !email) {
+      return res.status(400).json({ error: 'Please provide both the consultation code and your registered email address.' });
+    }
+
+    const cleanCode = campaignCode.toUpperCase().trim();
+    const cleanEmail = email.toLowerCase().trim();
+
+    const check = await validateStakeholderEntry(cleanCode, cleanEmail);
+    if (check.status !== 200) {
+      return res.status(check.status).json(check.payload);
+    }
+
+    const otpKey = `participate:${cleanCode}:${cleanEmail}`;
+    const otp = cryptoUtils.generateOtp();
+    const otpHash = await cryptoUtils.hashOtp(otp);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await db.query('DELETE FROM email_otps WHERE email = $1', [otpKey]);
+    await db.query(
+      'INSERT INTO email_otps (email, otp_hash, attempts, expires_at) VALUES ($1, $2, 0, $3)',
+      [otpKey, otpHash, expiresAt]
+    );
+
+    const deliveryMode =
+      String(check.stakeholder.delivery_mode || 'POTENTMAIL').toUpperCase().trim() === 'BOTH'
+        ? 'BOTH'
+        : 'POTENTMAIL';
+
+    const sendRes = await emailUtils.sendEmailDetailed({
+      to: cleanEmail,
+      firstName: check.stakeholder.first_name,
+      template: 'OTP',
+      data: { otp },
+      deliveryMode,
+    });
+
+    let msg = `A 6-digit verification OTP has been sent to ${cleanEmail} via PotentMail. Check your mail to continue.`;
+    if (deliveryMode === 'BOTH') {
+      if (sendRes.realEmailStatus === 'SENT') {
+        msg = `A 6-digit verification OTP has been sent to ${cleanEmail} (PotentMail & real email). Check your inbox to continue.`;
+      } else if (sendRes.realEmailStatus === 'NOT_CONFIGURED') {
+        msg = `A 6-digit verification OTP was sent to ${cleanEmail} via PotentMail; real email is not configured on the server.`;
+      } else {
+        msg = `A 6-digit verification OTP was sent to ${cleanEmail} via PotentMail, but real email delivery failed (${sendRes.realEmailError || 'SMTP error'}).`;
+      }
+    }
+
+    return res.json({
+      otpRequired: true,
+      message: msg,
+      email: cleanEmail,
+      campaignCode: cleanCode,
+      campaignTitle: check.campaign.title,
+      deliveryMode: sendRes.deliveryMode,
+      potentmailStatus: sendRes.potentmailStatus,
+      realEmailStatus: sendRes.realEmailStatus,
+    });
+  } catch (err) {
+    console.error('Error requesting consultation OTP:', err);
+    return res.status(500).json({ error: 'Failed to send verification OTP.' });
+  }
+});
+
+// ── 1b. POST /api/participate/verify-otp ──
+// Verifies the 6-digit OTP sent to stakeholder's mailbox and opens the consultation questions
+router.post('/verify-otp', participateRateLimiter, async (req, res) => {
+  try {
+    const { campaignCode, email, otp } = req.body || {};
+    if (!campaignCode || !email || !otp) {
+      return res.status(400).json({ error: 'Consultation code, email address, and 6-digit OTP are required.' });
+    }
+
+    const cleanCode = campaignCode.toUpperCase().trim();
+    const cleanEmail = email.toLowerCase().trim();
+    const cleanOtp = otp.toString().trim();
+
+    const check = await validateStakeholderEntry(cleanCode, cleanEmail);
+    if (check.status !== 200) {
+      return res.status(check.status).json(check.payload);
+    }
+
+    const otpKey = `participate:${cleanCode}:${cleanEmail}`;
+    const otpRes = await db.query(
+      'SELECT id, otp_hash, attempts, expires_at FROM email_otps WHERE email = $1 ORDER BY id DESC LIMIT 1',
+      [otpKey]
+    );
+
+    if (otpRes.rows.length === 0) {
+      return res.status(400).json({ error: 'No verification OTP found. Please request a new OTP.' });
+    }
+
+    const record = otpRes.rows[0];
+    if (new Date() > new Date(record.expires_at)) {
+      return res.status(400).json({ error: 'Verification OTP has expired. Please request a new one.' });
+    }
+
+    if (record.attempts >= 5) {
+      return res.status(429).json({ error: 'Too many incorrect OTP attempts. Please request a new OTP.' });
+    }
+
+    const isValid = await cryptoUtils.compareOtp(cleanOtp, record.otp_hash);
+    if (!isValid) {
+      await db.query('UPDATE email_otps SET attempts = attempts + 1 WHERE id = $1', [record.id]);
+      return res.status(400).json({ error: 'Invalid OTP code. Please check your mailbox and try again.' });
+    }
+
+    await db.query('DELETE FROM email_otps WHERE email = $1', [otpKey]);
+
+    const sessionPayload = await buildParticipationSession(check.campaign, check.stakeholder, cleanEmail);
+    return res.json(sessionPayload);
+  } catch (err) {
+    console.error('Error verifying consultation OTP:', err);
+    return res.status(500).json({ error: 'Failed to verify OTP.' });
+  }
+});
+
 // ── 1. POST /api/participate/enter ──
 router.post('/enter', participateRateLimiter, async (req, res) => {
   try {
-    const { campaignCode, email } = req.body;
+    const { campaignCode, email } = req.body || {};
 
     if (!campaignCode || !email) {
       return res.status(400).json({ error: GENERIC_ENTRY_ERROR });
@@ -361,116 +685,13 @@ router.post('/enter', participateRateLimiter, async (req, res) => {
     const cleanCode = campaignCode.toUpperCase().trim();
     const cleanEmail = email.toLowerCase().trim();
 
-    // 1. Check campaign exists and status is OPEN
-    const campRes = await db.query(
-      `SELECT id, title, description, status, opening_date, closing_date
-       FROM campaigns
-       WHERE UPPER(campaign_code) = $1 AND status = 'OPEN'`,
-      [cleanCode]
-    );
-
-    if (campRes.rows.length === 0) {
-      return res.status(400).json({ error: GENERIC_ENTRY_ERROR });
+    const check = await validateStakeholderEntry(cleanCode, cleanEmail);
+    if (check.status !== 200) {
+      return res.status(check.status).json(check.payload);
     }
 
-    const campaign = campRes.rows[0];
-    const now = new Date();
-
-    // 2. Check current date is within opening_date and closing_date
-    if (now < new Date(campaign.opening_date) || now > new Date(campaign.closing_date)) {
-      return res.status(400).json({ error: GENERIC_ENTRY_ERROR });
-    }
-
-    // 3. Check stakeholder is in this campaign's participant list
-    // Note: A stakeholder previously removed (is_active=false) stays eligible for campaigns they were already selected for!
-    const participantRes = await db.query(
-      `SELECT cp.id as participation_id, cp.invitation_token, cp.submission_status, cp.submitted_at,
-              s.id as stakeholder_id, s.first_name, s.last_name
-       FROM campaign_participants cp
-       JOIN stakeholders s ON cp.stakeholder_id = s.id
-       WHERE cp.campaign_id = $1 AND (LOWER(s.email) = $2 OR LOWER(COALESCE(s.alternate_email, '')) = $2)`,
-      [campaign.id, cleanEmail]
-    );
-
-    if (participantRes.rows.length === 0) {
-      return res.status(400).json({ error: GENERIC_ENTRY_ERROR });
-    }
-
-    const stakeholder = participantRes.rows[0];
-
-    // Check duplicate submission
-    const existingSubmission = await db.query(
-      `SELECT id FROM feedback_submissions WHERE campaign_id = $1 AND stakeholder_id = $2`,
-      [campaign.id, stakeholder.stakeholder_id]
-    );
-
-    if (stakeholder.submission_status === 'SUBMITTED' || stakeholder.submitted_at !== null || existingSubmission.rows.length > 0) {
-      return res.status(409).json({
-        error: 'You have already submitted feedback for this consultation. Each stakeholder is permitted one submission.',
-        alreadySubmitted: true,
-      });
-    }
-
-    // Ensure participation has an invitation token
-    let invToken = stakeholder.invitation_token;
-    if (!invToken) {
-      invToken = cryptoUtils.generateInvitationToken();
-      await db.query('UPDATE campaign_participants SET invitation_token = $1 WHERE id = $2', [invToken, stakeholder.participation_id]);
-    }
-
-    // 4. Generate short-lived participation JWT (2 hours)
-    const participationToken = authMiddleware.generateParticipationToken({
-      campaignId: campaign.id,
-      stakeholderId: stakeholder.stakeholder_id,
-      email: cleanEmail,
-    });
-
-    // 5. Fetch campaign questions with full schema (types, options, validations)
-    const questionsRes = await db.query(
-      `SELECT id, question_text, question_order, question_type, is_required, options, min_value, max_value, min_length, max_length
-       FROM campaign_questions
-       WHERE campaign_id = $1
-       ORDER BY question_order ASC`,
-      [campaign.id]
-    );
-
-    const questions = questionsRes.rows.map(q => {
-      let opts = [];
-      try {
-        opts = typeof q.options === 'string' ? JSON.parse(q.options) : (q.options || []);
-      } catch {
-        opts = [];
-      }
-      return {
-        id: q.id,
-        questionText: q.question_text,
-        questionOrder: q.question_order,
-        questionType: (q.question_type || 'TEXT').toUpperCase(),
-        isRequired: q.is_required !== false,
-        options: opts,
-        minValue: q.min_value ?? 1,
-        maxValue: q.max_value ?? 5,
-        minLength: q.min_length,
-        maxLength: q.max_length,
-      };
-    });
-
-    return res.json({
-      token: invToken || participationToken,
-      invitationToken: invToken,
-      jwtToken: participationToken,
-      campaign: {
-        id: campaign.id,
-        title: campaign.title,
-        description: campaign.description,
-        closingDate: campaign.closing_date,
-      },
-      questions,
-      stakeholder: {
-        firstName: stakeholder.first_name,
-        lastName: stakeholder.last_name,
-      },
-    });
+    const sessionPayload = await buildParticipationSession(check.campaign, check.stakeholder, cleanEmail);
+    return res.json(sessionPayload);
   } catch (err) {
     console.error('Error entering campaign consultation:', err);
     return res.status(400).json({ error: GENERIC_ENTRY_ERROR });
@@ -498,9 +719,11 @@ router.post('/comments', authMiddleware.authenticateParticipation, async (req, r
     }
 
     const campaign = campRes.rows[0];
-    const now = new Date();
 
-    if (campaign.status !== 'OPEN' || now < new Date(campaign.opening_date) || now > new Date(campaign.closing_date)) {
+    if (campaign.status !== 'OPEN' || !isWithinConsultationWindow(campaign.opening_date, campaign.closing_date)) {
+      if (campaign.status === 'OPEN') {
+        await autoCompleteExpiredCampaigns();
+      }
       return res.status(400).json({ error: 'This consultation is currently closed and no longer accepting submissions.' });
     }
 
@@ -532,14 +755,9 @@ router.post('/comments', authMiddleware.authenticateParticipation, async (req, r
       }
     }
 
-    // 4. Save comments with NLP sentiment classification
+    // 4. Save comments with sentiment kept pending until manual NLP analysis trigger
     for (const ans of answers) {
       const clean = sanitiseText(ans.text);
-      let sentiment = null;
-      try {
-        const nlpRes = await nlp.analyzeSentiment(clean);
-        sentiment = nlpRes.sentiment;
-      } catch (_) {}
 
       await db.query(
         `INSERT INTO comments (campaign_id, question_id, stakeholder_id, text, sentiment)
@@ -606,31 +824,17 @@ router.post('/verify-stakeholder', participateRateLimiter, async (req, res) => {
     );
 
     if (shRes.rows.length === 0) {
-      // Check if it corresponds to an invited Campaign Manager
+      // Check if it corresponds to an invited Campaign Manager so we can show clear instructions instead of mis-marking
       const mgrInvite = await db.query(
-        `SELECT id, first_name, last_name, email, department, status 
+        `SELECT id, first_name, last_name, email
          FROM manager_invitations 
          WHERE organisation_id = $1 AND (LOWER(email) = $2 OR UPPER(id::text) = $3)`,
         [org.id, cleanUserId.toLowerCase(), cleanUserId.toUpperCase()]
       );
 
       if (mgrInvite.rows.length > 0) {
-        await db.query(
-          `UPDATE manager_invitations SET status = 'ACCEPTED' WHERE id = $1`,
-          [mgrInvite.rows[0].id]
-        );
-        const mgr = mgrInvite.rows[0];
-        return res.json({
-          message: 'Enrollment confirmed successfully!',
-          stakeholder: {
-            id: mgr.id,
-            fullName: `${mgr.first_name} ${mgr.last_name || ''}`.trim(),
-            email: mgr.email,
-            userId: mgr.email,
-            department: mgr.department,
-            status: 'ACTIVE',
-            orgName: org.name,
-          },
+        return res.status(400).json({
+          error: 'This email belongs to a Campaign Manager invitation. Please use the Campaign Manager Activation Link ("Onboard as Manager") in your email to set your password and activate your account.',
         });
       }
 
@@ -639,7 +843,8 @@ router.post('/verify-stakeholder', participateRateLimiter, async (req, res) => {
       });
     }
 
-    const sh = shRes.rows[0];
+    // Prefer unverified record if multiple records share an employee_id
+    const sh = shRes.rows.find(r => !r.is_active || r.status !== 'ACTIVE') || shRes.rows[0];
 
     // 3. Update stakeholder status to ACTIVE and is_active = true
     await db.query(

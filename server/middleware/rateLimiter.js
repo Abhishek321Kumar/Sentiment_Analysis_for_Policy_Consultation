@@ -13,8 +13,8 @@ setInterval(() => {
 
 export function participateRateLimiter(req, res, next) {
   const ip = req.ip || req.connection.remoteAddress || 'unknown';
-  const email = (req.body.email || '').toLowerCase().trim();
-  const code = (req.body.campaignCode || '').toUpperCase().trim();
+  const email = (req.body.email || req.body.userId || req.params?.token || '').toString().toLowerCase().trim();
+  const code = (req.body.campaignCode || req.body.orgCode || '').toString().toUpperCase().trim();
 
   const key = `${ip}:${email}:${code}`;
   const now = Date.now();

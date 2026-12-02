@@ -11,6 +11,7 @@ const COUNTRY_CACHE_KEY = 'potentpolicy_cached_countries';
 const memoryCache = {
   countries: null,
   statesByCountry: {},
+  citiesByState: {},
   citiesByCountry: {},
 };
 
@@ -200,6 +201,55 @@ export async function getStatesForCountry(countryName) {
   return [];
 }
 
+function normalizeCityLabel(raw) {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Fetch cities for a given country and state using https://countriesnow.space/
+ */
+export async function getCitiesForState(countryName, stateName) {
+  if (!countryName || !stateName) return [];
+  const normCountry = countryName.trim();
+  const normState = stateName.trim();
+  const cacheKey = `${normCountry}::${normState}`;
+  if (memoryCache.citiesByState[cacheKey]) {
+    return memoryCache.citiesByState[cacheKey];
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+
+    const res = await fetch('https://countriesnow.space/api/v0.1/countries/state/cities', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ country: normCountry, state: normState }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (res.ok) {
+      const json = await res.json();
+      if (!json.error && Array.isArray(json.data)) {
+        const cities = Array.from(
+          new Set(json.data.map(normalizeCityLabel).filter(Boolean))
+        ).sort((a, b) => a.localeCompare(b));
+        memoryCache.citiesByState[cacheKey] = cities;
+        return cities;
+      }
+    }
+  } catch (err) {
+    console.warn(`[locationService] Could not fetch cities for "${normState}, ${normCountry}":`, err?.message || err);
+  }
+
+  return [];
+}
+
 /**
  * Fetch top cities for a given country code using https://countries.dev/cities
  */
@@ -226,7 +276,11 @@ export async function getCitiesForCountry(alpha2Code, query = '') {
       const data = await res.json();
       if (Array.isArray(data)) {
         const cityNames = data
-          .map(item => (typeof item === 'string' ? item : (item.name || item.city || item.placeName || '')))
+          .map(item =>
+            normalizeCityLabel(
+              typeof item === 'string' ? item : (item.name || item.city || item.placeName || '')
+            )
+          )
           .filter(Boolean);
         const unique = Array.from(new Set(cityNames));
         memoryCache.citiesByCountry[cacheKey] = unique;
@@ -259,7 +313,7 @@ export async function lookupPostalCode(alpha2Code, postalCode) {
       if (Array.isArray(data) && data[0]) {
         const item = data[0];
         return {
-          city: item.placeName || item.city || '',
+          city: normalizeCityLabel(item.placeName || item.city || ''),
           state: item.admin1?.name || item.state || '',
         };
       }

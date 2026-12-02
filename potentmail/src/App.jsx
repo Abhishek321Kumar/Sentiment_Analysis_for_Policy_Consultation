@@ -9,10 +9,9 @@ import './App.css';
 // Helper to render body text with auto-detected clickable links opening in a new tab
 function renderEmailBodyWithLinks(text) {
   if (!text) return null;
-  const urlRegex = /(https?:\/\/[^\s]+)/g;
-  const parts = text.split(urlRegex);
+  const parts = text.split(/(https?:\/\/[^\s]+)/g);
   return parts.map((part, i) => {
-    if (urlRegex.test(part)) {
+    if (/^https?:\/\/[^\s]+$/i.test(part)) {
       return (
         <a
           key={i}
@@ -47,6 +46,26 @@ export default function App() {
   const [copiedText, setCopiedText] = useState(false);
   const [mobileView, setMobileView] = useState('list'); // 'list' | 'detail'
   const [darkMode, setDarkMode] = useState(false);
+  const [readEmailIds, setReadEmailIds] = useState(() => {
+    try {
+      const saved = localStorage.getItem('potentmail_read_ids');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const markEmailAsRead = id => {
+    if (!id) return;
+    setReadEmailIds(prev => {
+      if (prev.includes(id)) return prev;
+      const next = [...prev, id];
+      try {
+        localStorage.setItem('potentmail_read_ids', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
 
   const selectedEmailRef = useRef(selectedEmail);
 
@@ -131,11 +150,19 @@ export default function App() {
     return Array.from(set);
   }, [emails]);
 
+  // Effective inbox filter: fall back to 'ALL' if previously selected recipient has no messages left
+  const effectiveFilter = useMemo(() => {
+    if (activeFilter !== 'ALL' && !loading && !distinctRecipients.includes(activeFilter.toLowerCase())) {
+      return 'ALL';
+    }
+    return activeFilter;
+  }, [activeFilter, loading, distinctRecipients]);
+
   // Filtered emails list sorted with most recent on top
   const filteredEmails = useMemo(() => {
     return emails
       .filter(em => {
-        if (activeFilter !== 'ALL' && em.to_email?.toLowerCase() !== activeFilter.toLowerCase()) {
+        if (effectiveFilter !== 'ALL' && em.to_email?.toLowerCase() !== effectiveFilter.toLowerCase()) {
           return false;
         }
         if (searchQuery.trim()) {
@@ -148,7 +175,18 @@ export default function App() {
         return true;
       })
       .sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime() || (b.id || 0) - (a.id || 0));
-  }, [emails, activeFilter, searchQuery]);
+  }, [emails, effectiveFilter, searchQuery]);
+
+  // Keep Reading Pane aligned with active account/search filter so clicking an account never displays a stale email from another recipient
+  useEffect(() => {
+    if (filteredEmails.length === 0) {
+      if (selectedEmail !== null) setSelectedEmail(null);
+      return;
+    }
+    if (!selectedEmail || !filteredEmails.some(e => e.id === selectedEmail.id)) {
+      setSelectedEmail(filteredEmails[0]);
+    }
+  }, [filteredEmails, selectedEmail]);
 
   const handleClearAll = async () => {
     if (!window.confirm('Delete all messages from mailbox?')) return;
@@ -157,6 +195,7 @@ export default function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       setEmails([]);
       setSelectedEmail(null);
+      setActiveFilter('ALL');
     } catch (err) {
       alert(err.message || 'Failed to clear mailbox.');
     }
@@ -216,6 +255,7 @@ export default function App() {
       case 'ORG_CODE': return 'pm-tag--org';
       case 'MANAGER_INVITE': return 'pm-tag--manager';
       case 'PASSWORD_RESET': return 'pm-tag--otp';
+      case 'CAMPAIGN_DELETION_REQUEST': return 'pm-tag--otp';
       default: return 'pm-tag--default';
     }
   };
@@ -228,6 +268,7 @@ export default function App() {
       case 'MANAGER_INVITE': return 'Manager Invitation';
       case 'STAKEHOLDER_ADDED': return 'Enrolled';
       case 'PASSWORD_RESET': return 'Password Reset';
+      case 'CAMPAIGN_DELETION_REQUEST': return 'Deletion Request';
       default: return 'Notice';
     }
   };
@@ -326,7 +367,7 @@ export default function App() {
             <span className="pm-nav-heading">Inboxes</span>
             <button
               type="button"
-              className={`pm-nav-item ${activeFilter === 'ALL' ? 'pm-nav-item--active' : ''}`}
+              className={`pm-nav-item ${effectiveFilter === 'ALL' ? 'pm-nav-item--active' : ''}`}
               onClick={() => setActiveFilter('ALL')}
             >
               <div className="pm-nav-item__left">
@@ -348,7 +389,7 @@ export default function App() {
               <div className="pm-accounts-scroll">
                 {distinctRecipients.map(recipient => {
                   const count = emails.filter(e => e.to_email?.toLowerCase() === recipient).length;
-                  const isSelected = activeFilter.toLowerCase() === recipient;
+                  const isSelected = effectiveFilter.toLowerCase() === recipient;
                   return (
                     <button
                       key={recipient}
@@ -380,14 +421,14 @@ export default function App() {
           <div className="pm-list-header">
             <div className="pm-list-header__left">
               <span className="pm-list-header__title">
-                {activeFilter === 'ALL' ? 'All Messages' : activeFilter}
+                {effectiveFilter === 'ALL' ? 'All Messages' : effectiveFilter}
               </span>
               <span className="pm-list-header__count">
                 ({filteredEmails.length})
               </span>
             </div>
 
-            {activeFilter !== 'ALL' && (
+            {effectiveFilter !== 'ALL' && (
               <button
                 type="button"
                 onClick={() => setActiveFilter('ALL')}
@@ -412,19 +453,24 @@ export default function App() {
             ) : (
               filteredEmails.map(em => {
                 const isSelected = selectedEmail?.id === em.id;
+                const isRead = readEmailIds.includes(em.id);
                 return (
                   <div
                     key={em.id}
-                    className={`pm-mail-item ${isSelected ? 'pm-mail-item--selected' : ''}`}
+                    className={`pm-mail-item ${isRead ? 'pm-mail-item--read' : 'pm-mail-item--unread'} ${isSelected ? 'pm-mail-item--selected' : ''}`}
                     onClick={() => {
                       setSelectedEmail(em);
+                      markEmailAsRead(em.id);
                       setMobileView('detail');
                     }}
                   >
                     <div className="pm-mail-item__top">
-                      <span className={`pm-tag ${getTagClass(em.template)}`}>
-                        {getTagLabel(em.template)}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        {!isRead && <span className="pm-unread-dot" title="Unread message" />}
+                        <span className={`pm-tag ${getTagClass(em.template)}`}>
+                          {getTagLabel(em.template)}
+                        </span>
+                      </div>
                       <span className="pm-mail-time">
                         {new Date(em.sent_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </span>

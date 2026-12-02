@@ -4,6 +4,7 @@ import {
   Search, CheckCircle2, Clock, AlertCircle, HelpCircle, Send, RotateCcw, Eye
 } from 'lucide-react';
 import MarkdownViewer from '../common/MarkdownViewer';
+import { formatIstDateTime } from '../../utils/istDateTime';
 
 export default function CampaignDetailsModal({
   isOpen,
@@ -15,15 +16,16 @@ export default function CampaignDetailsModal({
   onDelete,
   onResendInvitations,
   isAdmin = false,
+  canEdit = false,
   onRevertToDraft,
   onPermanentDelete,
   onViewResponses,
 }) {
-  if (!isOpen || !campaign) return null;
-
   const [activeTab, setActiveTab] = useState('roster'); // 'roster' | 'questions' | 'details'
   const [copiedToken, setCopiedToken] = useState(null);
   const [rosterSearch, setRosterSearch] = useState('');
+
+  if (!isOpen || !campaign) return null;
 
   const handleCopyLink = (token, pId) => {
     const fullUrl = `${window.location.origin}/participate?token=${token}`;
@@ -142,7 +144,7 @@ export default function CampaignDetailsModal({
                     <tr>
                       <th>Participant Name</th>
                       <th>Email &amp; Department</th>
-                      <th>Status</th>
+                      <th>Delivery Status</th>
                       <th>Submission Status</th>
                       <th style={{ textAlign: 'right' }}>Unique Access Link</th>
                     </tr>
@@ -157,6 +159,15 @@ export default function CampaignDetailsModal({
                     ) : (
                       filteredParticipants.map(p => {
                         const isSubmitted = p.submission_status === 'SUBMITTED' || p.has_submitted || p.submitted_at;
+                        const isInviteSent =
+                          !isDraft &&
+                          p.invitation_status !== 'Not Sent' &&
+                          p.invitation_status !== 'NOT_SENT' &&
+                          p.invitation_status !== 'FAILED' &&
+                          p.invitation_status !== 'Pending';
+                        const deliveryMode = String(p.delivery_mode || 'POTENTMAIL').toUpperCase() === 'BOTH' ? 'BOTH' : 'POTENTMAIL';
+                        const potentStatus = p.potentmail_status || (isInviteSent ? 'SENT' : isDraft ? 'PENDING' : 'NOT_SENT');
+                        const realStatus = deliveryMode === 'BOTH' ? (p.real_email_status || (isDraft ? 'PENDING' : 'PENDING')) : 'NOT_APPLICABLE';
                         const isCopied = copiedToken === p.id;
                         return (
                           <tr key={p.id}>
@@ -173,18 +184,58 @@ export default function CampaignDetailsModal({
                               <span className="dash-pill" style={{ fontSize: '0.7rem' }}>{p.department || 'General'}</span>
                             </td>
                             <td>
-                              <span
-                                style={{
-                                  fontSize: '0.74rem',
-                                  padding: '0.2rem 0.5rem',
-                                  borderRadius: '100px',
-                                  background: isSubmitted ? 'rgba(16, 185, 129, 0.1)' : 'rgba(99, 102, 241, 0.1)',
-                                  color: isSubmitted ? '#10b981' : 'var(--brand-accent)',
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {isSubmitted ? 'Completed' : (isDraft ? 'Pending' : 'Sent')}
-                              </span>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.28rem', alignItems: 'flex-start' }}>
+                                <span
+                                  style={{
+                                    fontSize: '0.71rem',
+                                    padding: '0.16rem 0.5rem',
+                                    borderRadius: '100px',
+                                    background: potentStatus === 'SENT' ? 'rgba(99, 102, 241, 0.1)' : 'rgba(245, 158, 11, 0.12)',
+                                    color: potentStatus === 'SENT' ? 'var(--brand-accent)' : '#b45309',
+                                    fontWeight: 600,
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  PotentMail: {potentStatus === 'SENT' ? 'Sent' : potentStatus === 'PENDING' ? 'Pending' : 'Failed'}
+                                </span>
+                                {deliveryMode === 'BOTH' ? (
+                                  <span
+                                    title={p.real_email_error || undefined}
+                                    style={{
+                                      fontSize: '0.71rem',
+                                      padding: '0.16rem 0.5rem',
+                                      borderRadius: '100px',
+                                      background:
+                                        realStatus === 'SENT'
+                                          ? 'rgba(16, 185, 129, 0.12)'
+                                          : realStatus === 'FAILED'
+                                            ? 'rgba(239, 68, 68, 0.12)'
+                                            : 'rgba(245, 158, 11, 0.12)',
+                                      color:
+                                        realStatus === 'SENT'
+                                          ? '#15803d'
+                                          : realStatus === 'FAILED'
+                                            ? '#dc2626'
+                                            : '#b45309',
+                                      fontWeight: 600,
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    Real Email:{' '}
+                                    {realStatus === 'SENT'
+                                      ? 'Sent'
+                                      : realStatus === 'FAILED'
+                                        ? 'Failed'
+                                        : realStatus === 'NOT_CONFIGURED'
+                                          ? 'Not Configured'
+                                          : 'Pending'}
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', paddingLeft: '0.15rem' }}>
+                                    Real Email: Not Enabled
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td>
                               {isSubmitted ? (
@@ -312,16 +363,16 @@ export default function CampaignDetailsModal({
                 </div>
 
                 <div className="dash-profile-display-item">
-                  <span className="dash-profile-display-label">Start Date</span>
+                  <span className="dash-profile-display-label">Start Date &amp; Time (IST)</span>
                   <span className="dash-profile-display-value">
-                    {new Date(campaign.opening_date).toLocaleDateString()}
+                    {campaign.opening_date ? formatIstDateTime(campaign.opening_date) : 'Not set'}
                   </span>
                 </div>
 
                 <div className="dash-profile-display-item">
-                  <span className="dash-profile-display-label">Closing Date</span>
+                  <span className="dash-profile-display-label">Closing Date &amp; Time (IST)</span>
                   <span className="dash-profile-display-value">
-                    {new Date(campaign.closing_date).toLocaleDateString()}
+                    {campaign.closing_date ? formatIstDateTime(campaign.closing_date) : 'Not set'}
                   </span>
                 </div>
 
@@ -359,9 +410,9 @@ export default function CampaignDetailsModal({
         </div>
 
         {/* Footer */}
-        <div className="dash-modal-footer" style={{ borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div>
-            {isDraft && onEditDraft && (
+        <div className="dash-modal-footer" style={{ borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            {isDraft && onEditDraft && (isAdmin || canEdit) && (
               <button
                 type="button"
                 className="dash-btn-primary dash-btn-sm"
@@ -373,7 +424,7 @@ export default function CampaignDetailsModal({
                 Edit Draft Campaign
               </button>
             )}
-            {isOpenStatus && onResendInvitations && (
+            {isOpenStatus && onResendInvitations && (isAdmin || canEdit) && (
               <button
                 type="button"
                 className="dash-btn-secondary dash-btn-sm"
@@ -399,8 +450,8 @@ export default function CampaignDetailsModal({
             )}
           </div>
 
-          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-            {((isDeleted && isAdmin) || isClosed) && onRevertToDraft && (
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            {((isDeleted && isAdmin) || (isClosed && !isAdmin && canEdit)) && onRevertToDraft && (
               <button
                 type="button"
                 className="dash-btn-primary dash-btn-sm"
@@ -434,7 +485,7 @@ export default function CampaignDetailsModal({
                 Delete Permanently
               </button>
             )}
-            {!isDeleted && onDelete && (
+            {!isDeleted && !isAdmin && onDelete && canEdit && (
               <button
                 type="button"
                 className="dash-btn-secondary dash-btn-sm"

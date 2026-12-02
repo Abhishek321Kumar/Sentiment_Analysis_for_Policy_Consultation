@@ -11,6 +11,25 @@ export async function fetchEmails() {
   return raw.slice().sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime());
 }
 
+export async function fetchStakeholderStatuses() {
+  const res = await fetch('/api/dev/stakeholder-statuses');
+  if (res.status === 404) return { outdated: true, statuses: null };
+  if (!res.ok) return { outdated: false, statuses: null };
+  const data = await res.json();
+  return {
+    outdated: false,
+    statuses: Array.isArray(data.statuses) ? data.statuses : null,
+    organisations: Array.isArray(data.organisations) ? data.organisations : [],
+  };
+}
+
+export async function fetchLiveCampaignInvites() {
+  const res = await fetch('/api/dev/campaign-invites');
+  if (!res.ok) return null;
+  const data = await res.json();
+  return Array.isArray(data.campaigns) ? data.campaigns : null;
+}
+
 export async function deleteEmail(id) {
   const res = await fetch(`/api/dev/emails/${id}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to delete email`);
@@ -32,6 +51,24 @@ export async function verifyStakeholder({ userId, orgCode }) {
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}: Verification failed`);
+  }
+  return data;
+}
+
+export async function verifyStakeholdersBatch(items) {
+  const res = await fetch('/api/dev/verify-stakeholders-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  });
+  if (res.status === 404) {
+    const err = new Error('Batch verification endpoint unavailable');
+    err.status = 404;
+    throw err;
+  }
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}: Batch verification failed`);
   }
   return data;
 }

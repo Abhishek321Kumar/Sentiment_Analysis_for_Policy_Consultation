@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Link, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import {
   Eye, EyeOff, LogIn, AlertCircle, ShieldCheck,
   TrendingUp, ArrowRight, ArrowLeft, CheckCircle2, Building2,
@@ -11,16 +11,11 @@ import { useTheme } from '../context/ThemeContext';
 import Footer from '../components/Footer';
 import './AuthPages.css';
 
-const DEMO_CREDENTIALS = {
-  admin: { role: 'Administrator', email: 'admin@demo.org', password: 'Demo@1234' },
-  manager: { role: 'Campaign Manager', email: 'manager@demo.org', password: 'Demo@1234' },
-};
-
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { login } = useAuth();
+  const { login, user, token, loading: authLoading } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
   const activeRole = searchParams.get('role'); // 'admin' | 'manager' | null
@@ -68,8 +63,6 @@ export default function LoginPage() {
     }
   };
 
-  const showDemo = import.meta.env.VITE_SHOW_DEMO !== 'false';
-
   // Reset form errors when switching roles
   useEffect(() => {
     setErrors({});
@@ -77,14 +70,14 @@ export default function LoginPage() {
   }, [activeRole]);
 
   const handleRoleSelect = roleKey => {
-    setSearchParams({ role: roleKey });
+    setSearchParams({ role: roleKey }, { replace: true });
     setForm({ email: '', password: '' });
     setErrors({});
     setApiError('');
   };
 
   const handleBackToRoles = () => {
-    setSearchParams({});
+    setSearchParams({}, { replace: true });
     setForm({ email: '', password: '' });
     setErrors({});
     setApiError('');
@@ -113,14 +106,36 @@ export default function LoginPage() {
     const errs = validate();
     if (Object.keys(errs).length) { setErrors(errs); return; }
 
+    if (activeRole !== 'admin' && activeRole !== 'manager') {
+      setApiError('Please select a valid login portal role before signing in.');
+      return;
+    }
+
     setLoading(true);
     setApiError('');
+
+    const expectedPortalRole = activeRole === 'admin' ? 'ADMIN' : 'CAMPAIGN_MANAGER';
 
     try {
       const res = await api.post('/auth/login', {
         email: form.email.trim(),
         password: form.password,
+        portalRole: expectedPortalRole,
       });
+
+      const returnedRoles = Array.isArray(res.user?.roles) ? res.user.roles : [];
+      if (
+        (expectedPortalRole === 'ADMIN' && !returnedRoles.includes('ADMIN')) ||
+        (expectedPortalRole === 'CAMPAIGN_MANAGER' && (returnedRoles.includes('ADMIN') || !returnedRoles.includes('CAMPAIGN_MANAGER')))
+      ) {
+        setLoading(false);
+        setApiError(
+          expectedPortalRole === 'ADMIN'
+            ? 'Access denied: Please sign in through the Campaign Manager login portal.'
+            : 'Access denied: Administrator accounts can only sign in through the Administrator login portal.'
+        );
+        return;
+      }
 
       login(res.token, res.user);
       setLoading(false);
@@ -133,11 +148,10 @@ export default function LoginPage() {
     }
   };
 
-  const fillDemo = cred => {
-    setForm({ email: cred.email, password: cred.password });
-    setErrors({});
-    setApiError('');
-  };
+  // If already authenticated, redirect to dashboard instead of rendering login screen
+  if (!authLoading && token && user) {
+    return <Navigate to="/dashboard" replace />;
+  }
 
   // ══════════════════════════════════════════════════════════════
   // VIEW 1: ROLE SELECTION INTERFACE
@@ -303,7 +317,6 @@ export default function LoginPage() {
   // VIEW 2: ROLE-SPECIFIC LOGIN FORM
   // ══════════════════════════════════════════════════════════════
   const isAdminPortal = activeRole === 'admin';
-  const demoCred = isAdminPortal ? DEMO_CREDENTIALS.admin : DEMO_CREDENTIALS.manager;
 
   return (
     <div className="auth-page animate-fade-in">
@@ -424,24 +437,6 @@ export default function LoginPage() {
                 )}
               </button>
             </form>
-
-            {/* Quick Demo Credentials */}
-            {showDemo && (
-              <>
-                <div className="divider-text">one-click demo credentials</div>
-                <button
-                  className="demo-card"
-                  onClick={() => fillDemo(demoCred)}
-                  type="button"
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                    {isAdminPortal ? <ShieldCheck size={16} color="var(--brand-accent)" /> : <TrendingUp size={16} color="var(--sentiment-positive)" />}
-                    <span className="demo-card__role">Fill Demo {demoCred.role}</span>
-                  </div>
-                  <span className="demo-card__email">{demoCred.email}</span>
-                </button>
-              </>
-            )}
 
             {/* Portal Switch Link */}
             <div style={{ textAlign: 'center', marginTop: '0.5rem', fontSize: '0.85rem' }}>

@@ -8,6 +8,7 @@
   --pm-bg-surface: #ffffff;
   --pm-bg-sidebar: #f1f5f9;
   --pm-bg-hover: #f1f5f9;
+  --pm-bg-read: #eceff4;
   --pm-border: #e2e8f0;
   --pm-border-subtle: #edf2f7;
   --pm-text-main: #0f172a;
@@ -24,6 +25,7 @@
   --pm-bg-surface: #111827;
   --pm-bg-sidebar: #0e1526;
   --pm-bg-hover: #1e293b;
+  --pm-bg-read: #0a101d;
   --pm-border: #1e293b;
   --pm-border-subtle: #172033;
   --pm-text-main: #f8fafc;
@@ -477,10 +479,45 @@ body {
   padding: 0.9rem 1.15rem;
   border-bottom: 1px solid var(--pm-border-subtle);
   cursor: pointer;
-  transition: background 0.12s ease;
+  transition: background 0.14s ease, opacity 0.14s ease;
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
+}
+
+.pm-mail-item--unread .pm-mail-subject {
+  font-weight: 700;
+  color: var(--pm-text-main);
+}
+
+.pm-mail-item--read {
+  background: var(--pm-bg-read);
+}
+
+.pm-mail-item--read .pm-mail-subject {
+  font-weight: 500;
+  color: var(--pm-text-secondary);
+}
+
+.pm-mail-item--read .pm-mail-snippet,
+.pm-mail-item--read .pm-mail-to,
+.pm-mail-item--read .pm-mail-time {
+  color: var(--pm-text-muted);
+  opacity: 0.82;
+}
+
+.pm-mail-item--read .pm-tag {
+  opacity: 0.72;
+}
+
+.pm-unread-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pm-accent);
+  flex-shrink: 0;
+  display: inline-block;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.15);
 }
 
 .pm-mail-item:hover {
@@ -488,7 +525,7 @@ body {
 }
 
 .pm-mail-item--selected {
-  background: var(--pm-accent-soft);
+  background: var(--pm-accent-soft) !important;
   border-left: 3px solid var(--pm-accent);
 }
 

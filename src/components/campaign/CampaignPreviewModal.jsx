@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, CheckCircle2, Star, HelpCircle, AlertCircle, FileText, Calendar } from 'lucide-react';
 import MarkdownViewer from '../common/MarkdownViewer';
+import { formatIstDateTime } from '../../utils/istDateTime';
 
 export default function CampaignPreviewModal({
   isOpen,
@@ -10,10 +11,10 @@ export default function CampaignPreviewModal({
   questions = [],
   orgName = 'PotentPolicy Institute',
 }) {
-  if (!isOpen) return null;
-
   // Local state to simulate stakeholder interaction during preview
   const [dummyAnswers, setDummyAnswers] = useState({});
+
+  if (!isOpen) return null;
 
   const handleRadioChange = (qId, option) => {
     setDummyAnswers(p => ({ ...p, [qId]: option }));
@@ -98,7 +99,7 @@ export default function CampaignPreviewModal({
                 <div style={{ fontSize: '0.78rem', background: 'var(--bg-card)', padding: '0.35rem 0.65rem', borderRadius: '6px', border: '1px solid var(--border-color)', color: 'var(--text-primary)', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
                   <Calendar size={13} color="var(--brand-accent)" />
                   <span>
-                    Consultation Window: {new Date(campaignDetails.openingDate).toLocaleDateString()} &mdash; {new Date(campaignDetails.closingDate).toLocaleDateString()}
+                    Consultation Window: {formatIstDateTime(campaignDetails.openingDate)} &mdash; {formatIstDateTime(campaignDetails.closingDate)}
                   </span>
                 </div>
               )}

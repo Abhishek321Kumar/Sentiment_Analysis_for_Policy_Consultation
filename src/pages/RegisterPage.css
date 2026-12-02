@@ -1137,12 +1137,67 @@
 .org-review-row span:first-child {
   color: var(--text-muted);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .org-review-row span:last-child {
   color: var(--text-primary);
   font-weight: 600;
   text-align: right;
+}
+
+/* ── Structured Alignment for 3. Size & Structure Review Card ── */
+.org-review-structure-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem 2.5rem;
+  margin-top: 0.35rem;
+}
+
+.org-review-structure-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.org-review-kv {
+  display: grid;
+  grid-template-columns: 175px 1fr;
+  align-items: baseline;
+  gap: 0.85rem;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.org-review-kv--full {
+  grid-column: 1 / -1;
+  padding-top: 0.65rem;
+  margin-top: 0.15rem;
+  border-top: 1px dashed var(--border-color);
+}
+
+.org-review-kv__label {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.org-review-kv__val {
+  color: var(--text-primary);
+  font-weight: 600;
+  text-align: left;
+  word-break: break-word;
+}
+
+@media (max-width: 768px) {
+  .org-review-structure-grid {
+    grid-template-columns: 1fr;
+    gap: 0.65rem;
+  }
+  .org-review-kv {
+    grid-template-columns: 150px 1fr;
+  }
 }
 
 /* ── Wizard Navigation Footer ── */

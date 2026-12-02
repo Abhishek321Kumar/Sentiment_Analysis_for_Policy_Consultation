@@ -3,24 +3,16 @@ import db from '../db.js';
 import cryptoUtils from '../utils/crypto.js';
 import emailUtils from '../utils/email.js';
 import authMiddleware from '../middleware/auth.js';
+import { normalizePrimaryDepartments } from '../utils/departmentQuota.js';
 
 const router = express.Router();
 
 function parsePrimaryDepartments(raw) {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return String(raw)
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean);
-  }
+  return normalizePrimaryDepartments(raw);
 }
 
 function formatOrgResponse(org) {
+  const parsedPrimary = parsePrimaryDepartments(org.primary_departments);
   return {
     id: org.id,
     organisationId: org.id,
@@ -50,7 +42,8 @@ function formatOrgResponse(org) {
     employeeCount: org.employee_count ?? org.expected_stakeholders ?? null,
     departmentCount: org.department_count ?? null,
     branchCount: org.branch_count ?? null,
-    primaryDepartments: parsePrimaryDepartments(org.primary_departments),
+    primaryDepartments: parsedPrimary,
+    primaryDepartmentCount: parsedPrimary.length > 0 ? parsedPrimary.length : (org.primary_department_count || 0),
     organisationStructure: org.organisation_structure || 'Centralised',
     expectedStakeholders: org.expected_stakeholders ?? org.employee_count ?? null,
     status: org.status || 'ACTIVE',
@@ -167,7 +160,10 @@ router.put(
         .toString()
         .trim();
 
-      if (resolvedContactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedContactEmail)) {
+      if (resolvedPostal && !/^\d{4,10}$/.test(resolvedPostal)) {
+        return res.status(400).json({ error: 'Postal / ZIP Code must contain only numbers (4–10 digits).' });
+      }
+      if (resolvedContactEmail && !/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(resolvedContactEmail)) {
         return res.status(400).json({ error: 'Please enter a valid Official Contact Email address.' });
       }
 
@@ -218,10 +214,24 @@ router.put(
           ? parseInt(branchCount, 10)
           : org.branch_count ?? null;
 
-      const resolvedPrimaryDepts =
+      const resolvedPrimaryList =
         primaryDepartments !== undefined
-          ? JSON.stringify(parsePrimaryDepartments(primaryDepartments))
-          : org.primary_departments || '[]';
+          ? parsePrimaryDepartments(primaryDepartments)
+          : parsePrimaryDepartments(org.primary_departments);
+
+      if (parsedDeptCount !== null && !isNaN(parsedDeptCount)) {
+        if (parsedDeptCount < 1) {
+          return res.status(400).json({ error: 'Number of Departments must be at least 1.' });
+        }
+        if (resolvedPrimaryList.length > parsedDeptCount) {
+          return res.status(400).json({
+            error: `Departments (${resolvedPrimaryList.length}) cannot exceed Number of Departments (${parsedDeptCount}).`,
+          });
+        }
+      }
+
+      const resolvedPrimaryDepts = JSON.stringify(resolvedPrimaryList);
+      const resolvedPrimaryDeptCount = resolvedPrimaryList.length;
 
       // Generate unique orgCode if not yet generated
       let orgCode = org.org_code;
@@ -257,13 +267,14 @@ router.put(
              department_count = $19,
              branch_count = $20,
              primary_departments = $21,
-             organisation_structure = $22,
-             expected_stakeholders = $23,
-             org_code = $24,
+             primary_department_count = $22,
+             organisation_structure = $23,
+             expected_stakeholders = $24,
+             org_code = $25,
              profile_completed = true,
              status = 'ACTIVE',
              updated_at = CURRENT_TIMESTAMP
-         WHERE id = $25`,
+         WHERE id = $26`,
         [
           resolvedName,
           resolvedDisplayName,
@@ -286,6 +297,7 @@ router.put(
           isNaN(parsedDeptCount) ? null : parsedDeptCount,
           isNaN(parsedBranchCount) ? null : parsedBranchCount,
           resolvedPrimaryDepts,
+          resolvedPrimaryDeptCount,
           resolvedStructure,
           isNaN(parsedEmpCount) ? null : parsedEmpCount,
           orgCode,
@@ -409,6 +421,7 @@ router.post('/register', async (req, res) => {
       email,
       phone = '',
       password,
+      verificationToken,
     } = req.body;
 
     const finalOrgName = (organisationName || orgName || '').trim();
@@ -426,6 +439,20 @@ router.post('/register', async (req, res) => {
       .replace(/\/.*$/, '');
     const finalSize = (companySize || size || 'Medium').trim();
     const finalAdminEmail = (email || '').trim().toLowerCase();
+
+    if (verificationToken) {
+      try {
+        const decoded = authMiddleware.verifyToken(verificationToken);
+        if (
+          decoded?.purpose !== 'ADMIN_REGISTRATION_EMAIL' ||
+          String(decoded?.email || '').toLowerCase().trim() !== finalAdminEmail
+        ) {
+          return res.status(400).json({ error: 'Work email verification token does not match the submitted email address.' });
+        }
+      } catch {
+        return res.status(400).json({ error: 'Work email verification has expired. Please verify your email OTP again.' });
+      }
+    }
 
     let fName = (firstName || '').trim();
     let lName = (lastName || '').trim();
@@ -458,8 +485,31 @@ router.post('/register', async (req, res) => {
         error: 'Step 4 Incomplete: Administrator Full Name, Designation, Official Email, and Password are required.',
       });
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalAdminEmail)) {
-      return res.status(400).json({ error: 'Please enter a valid Administrator email address.' });
+    if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(finalAdminEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid Administrator email address with @ and domain name.' });
+    }
+    if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(finalContactEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid Official Contact Email with @ and domain name.' });
+    }
+    const cleanPostal = (postalCode || '').toString().trim();
+    if (cleanPostal && !/^\d{4,10}$/.test(cleanPostal)) {
+      return res.status(400).json({ error: 'Postal / ZIP Code must contain only numbers (4–10 digits).' });
+    }
+    const rawContactDigits = (contactNumber || '').toString().replace(/\D/g, '');
+    const tenContactDigits =
+      rawContactDigits.length === 12 && rawContactDigits.startsWith('91')
+        ? rawContactDigits.slice(2)
+        : rawContactDigits;
+    if (contactNumber && tenContactDigits.length !== 10) {
+      return res.status(400).json({ error: 'Official Contact Number must be exactly 10 digits.' });
+    }
+    const rawAdminDigits = (phone || '').toString().replace(/\D/g, '');
+    const tenAdminDigits =
+      rawAdminDigits.length === 12 && rawAdminDigits.startsWith('91')
+        ? rawAdminDigits.slice(2)
+        : rawAdminDigits;
+    if (phone && tenAdminDigits.length !== 10) {
+      return res.status(400).json({ error: 'Administrator Contact Number must be exactly 10 digits.' });
     }
 
     // Check duplicate organisation name or domain
@@ -494,6 +544,16 @@ router.post('/register', async (req, res) => {
     const parsedEmp = parseInt(employeeCount, 10) || 0;
     const parsedDept = parseInt(departmentCount, 10) || 1;
     const parsedBranch = branchCount ? parseInt(branchCount, 10) : null;
+    const cleanedPrimaryDepts = parsePrimaryDepartments(primaryDepartments);
+
+    if (parsedDept < 1) {
+      return res.status(400).json({ error: 'Number of Departments must be at least 1.' });
+    }
+    if (cleanedPrimaryDepts.length > parsedDept) {
+      return res.status(400).json({
+        error: `Departments (${cleanedPrimaryDepts.length}) cannot exceed Number of Departments (${parsedDept}).`,
+      });
+    }
 
     // Create Organisation
     const newOrgRes = await db.query(
@@ -502,14 +562,14 @@ router.post('/register', async (req, res) => {
          website, logo_url, description, year_established, domain,
          country, state, city, registered_address, postal_code,
          contact_email, contact_number, size, employee_count, department_count,
-         branch_count, primary_departments, organisation_structure, expected_stakeholders, status
+         branch_count, primary_departments, primary_department_count, organisation_structure, expected_stakeholders, status
        )
        VALUES (
          $1, $2, $3, true, $4, $5,
          $6, $7, $8, $9, $10,
          $11, $12, $13, $14, $15,
          $16, $17, $18, $19, $20,
-         $21, $22, $23, $19, 'ACTIVE'
+         $21, $22, $23, $24, $19, 'ACTIVE'
        )
        RETURNING *`,
       [
@@ -534,7 +594,8 @@ router.post('/register', async (req, res) => {
         parsedEmp,
         parsedDept,
         isNaN(parsedBranch) ? null : parsedBranch,
-        JSON.stringify(parsePrimaryDepartments(primaryDepartments)),
+        JSON.stringify(cleanedPrimaryDepts),
+        cleanedPrimaryDepts.length,
         organisationStructure,
       ]
     );
@@ -550,7 +611,7 @@ router.post('/register', async (req, res) => {
            organisation_id, first_name, last_name, email, phone,
            department, designation, account_status, password_hash, email_verified
          )
-         VALUES ($1, $2, $3, $4, $5, 'Executive Governance', $6, 'ACTIVE', $7, true)
+         VALUES ($1, $2, $3, $4, $5, '', $6, 'ACTIVE', $7, true)
          RETURNING id`,
         [
           createdOrg.id,
@@ -580,15 +641,18 @@ router.post('/register', async (req, res) => {
       ]
     );
 
-    // Dispatch successful registration email with Organisation Code to Administrator
-    emailUtils.sendEmail({
+    // Dispatch successful account creation email (PotentMail + SMTP when configured) with Org Code and dashboard link
+    emailUtils.sendEmailDetailed({
       to: finalAdminEmail,
       firstName: fName,
       template: 'ORG_CODE',
+      deliveryMode: 'BOTH',
       data: {
         orgName: finalOrgName,
         orgCode,
         email: finalAdminEmail,
+        dashboardUrl: 'http://localhost:5173/dashboard',
+        loginUrl: 'http://localhost:5173/login',
       },
     });
 
@@ -608,7 +672,7 @@ router.post('/register', async (req, res) => {
         lastName: lName,
         email: finalAdminEmail,
         phone: (phone || contactNumber || '').trim(),
-        department: 'Executive Governance',
+        department: '',
         designation: designation.trim(),
         accountStatus: 'ACTIVE',
         organisationId: createdOrg.id,

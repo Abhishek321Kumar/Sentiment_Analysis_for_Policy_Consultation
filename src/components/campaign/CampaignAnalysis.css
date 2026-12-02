@@ -1,0 +1,354 @@
+/* ============================================================
+   CampaignAnalysis.css — Toolbar Buttons & Dedicated Print Briefing Styles
+   ============================================================ */
+
+.analysis-btn-print,
+.analysis-btn-share,
+.analysis-btn-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.42rem;
+  padding: 0.46rem 0.96rem;
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.25;
+  border-radius: 8px;
+  cursor: pointer;
+  color: #ffffff;
+  border: 1px solid transparent;
+  box-shadow: 0 1px 3px rgba(35, 39, 42, 0.14);
+  transition: background-color 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+  white-space: nowrap;
+}
+
+.analysis-btn-print {
+  background-color: #181a1c;
+  border-color: #181a1c;
+}
+
+.analysis-btn-print:hover:not(:disabled) {
+  background-color: #2c3034;
+  border-color: #2c3034;
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(24, 26, 28, 0.25);
+}
+
+.analysis-btn-share {
+  background-color: #c2410c;
+}
+
+.analysis-btn-share:hover:not(:disabled) {
+  background-color: #9a3009;
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(194, 65, 12, 0.28);
+}
+
+.analysis-btn-delete {
+  background-color: #dc2626;
+}
+
+.analysis-btn-delete:hover:not(:disabled) {
+  background-color: #b91c1c;
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(220, 38, 38, 0.28);
+}
+
+.analysis-btn-print:active:not(:disabled),
+.analysis-btn-share:active:not(:disabled),
+.analysis-btn-delete:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.analysis-btn-print:disabled,
+.analysis-btn-share:disabled,
+.analysis-btn-delete:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+[data-theme="dark"] .analysis-btn-print {
+  background-color: #334155;
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+[data-theme="dark"] .analysis-btn-print:hover:not(:disabled) {
+  background-color: #475569;
+}
+
+[data-theme="dark"] .analysis-btn-share {
+  background-color: #c2410c;
+}
+
+[data-theme="dark"] .analysis-btn-share:hover:not(:disabled) {
+  background-color: #ea580c;
+}
+
+[data-theme="dark"] .analysis-btn-delete {
+  background-color: #dc2626;
+}
+
+[data-theme="dark"] .analysis-btn-delete:hover:not(:disabled) {
+  background-color: #ef4444;
+}
+
+/* ============================================================
+   Dedicated Print Briefing Sheet (Hidden on screen, Exclusive on print)
+   ============================================================ */
+
+.analysis-print-portal {
+  display: none;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 10mm 10mm 16mm 10mm;
+}
+
+@media print {
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fdfbf7 !important;
+    color: #23272a !important;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Print ONLY the formatted briefing document — omit sidebar, navbars, company details, buttons, pagination */
+  body > *:not(.analysis-print-portal) {
+    display: none !important;
+  }
+
+  .analysis-print-portal {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fdfbf7 !important;
+    color: #23272a !important;
+  }
+
+  .apb-brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    background: #ffffff !important;
+    border: 1px solid #e2e8f0;
+  }
+
+  .apb-org-logo-box {
+    width: 34px;
+    height: 34px;
+    border-radius: 7px;
+    border: 1px solid #cbd5e1;
+    background: #f4f1ec !important;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    font-family: 'Outfit', sans-serif !important;
+    font-weight: 800;
+    font-size: 13px;
+    color: #23272a !important;
+  }
+
+  .apb-print-footer {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    padding: 4px 4px 0;
+    border-top: 1px solid #e2e8f0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-family: 'Inter', sans-serif !important;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: #718096 !important;
+    background: #fdfbf7 !important;
+  }
+
+  .apb-page-one {
+    background: #23272a !important;
+    color: #fdfbf7 !important;
+    border-radius: 14px;
+    overflow: hidden;
+    padding: 0 0 22px 0;
+    margin-bottom: 16px;
+    border: 1px solid #181a1c;
+    break-inside: avoid;
+  }
+
+  .apb-hero-band {
+    background: #c2410c !important;
+    color: #ffffff !important;
+    padding: 20px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+  }
+
+  .apb-hero-title {
+    font-family: 'Outfit', sans-serif !important;
+    font-size: 22px;
+    font-weight: 800;
+    line-height: 1.2;
+    margin: 0 0 8px 0;
+    color: #ffffff !important;
+  }
+
+  .apb-hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.92) !important;
+  }
+
+  .apb-hero-pill {
+    background: rgba(35, 39, 42, 0.34) !important;
+    padding: 3px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+  }
+
+  .apb-body-pad {
+    padding: 20px 24px 0;
+  }
+
+  .apb-eyebrow {
+    font-family: 'Outfit', sans-serif !important;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #fdba74 !important;
+    margin: 0 0 5px 0;
+  }
+
+  .apb-verdict-title {
+    font-family: 'Outfit', sans-serif !important;
+    font-size: 18px;
+    font-weight: 800;
+    margin: 0 0 6px 0;
+    color: #fdfbf7 !important;
+  }
+
+  .apb-verdict-desc {
+    font-size: 12px;
+    line-height: 1.55;
+    color: #e2e8f0 !important;
+    margin: 0 0 18px 0;
+  }
+
+  .apb-section-kicker {
+    font-family: 'Outfit', sans-serif !important;
+    font-size: 13px;
+    font-weight: 800;
+    color: #86efac !important;
+    margin: 0 0 4px 0;
+  }
+
+  .apb-section-sub {
+    font-size: 11px;
+    color: #cbd5e1 !important;
+    margin: 0 0 14px 0;
+  }
+
+  .apb-rings-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+
+  .apb-ring-card {
+    background: rgba(255, 255, 255, 0.06) !important;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 12px 10px;
+    text-align: center;
+    break-inside: avoid;
+  }
+
+  .apb-callout-box {
+    margin: 16px 24px 0;
+    background: #fdfbf7 !important;
+    color: #23272a !important;
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    break-inside: avoid;
+  }
+
+  .apb-page-break {
+    page-break-before: always;
+    break-before: page;
+  }
+
+  .apb-band-header {
+    background: #23272a !important;
+    color: #fdfbf7 !important;
+    font-family: 'Outfit', sans-serif !important;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    padding: 9px 14px;
+    border-radius: 8px;
+    margin: 0 0 12px 0;
+    border-left: 5px solid #c2410c;
+  }
+
+  .apb-dept-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+
+  .apb-dept-card {
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid #cbd5e1;
+    background: #ffffff !important;
+    break-inside: avoid;
+  }
+
+  .apb-q-card {
+    background: #ffffff !important;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    padding: 13px 15px;
+    margin-bottom: 12px;
+  }
+
+  .apb-q-header {
+    break-inside: avoid;
+    break-after: avoid;
+  }
+
+  .apb-response-card {
+    background: #fdfbf7 !important;
+    border: 1px solid #e2e8f0;
+    border-radius: 7px;
+    padding: 9px 11px;
+    margin-top: 7px;
+    break-inside: avoid;
+  }
+}

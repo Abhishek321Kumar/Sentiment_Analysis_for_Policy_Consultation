@@ -179,10 +179,23 @@ body {
 .sim-panel-header {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   margin-bottom: 1.25rem;
   flex-wrap: wrap;
-  gap: 0.75rem;
+  gap: 1rem;
+}
+
+.sim-panel-header__text {
+  flex: 1 1 320px;
+  min-width: 260px;
+}
+
+.sim-panel-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .sim-panel-title {
@@ -450,5 +463,104 @@ body {
 /* Monospace text */
 .font-mono {
   font-family: var(--font-mono);
+}
+
+/* Registration Selection & Filter Controls */
+.sim-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+}
+
+.sim-search-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 220px;
+  max-width: 340px;
+}
+
+.sim-search-icon {
+  position: absolute;
+  left: 0.75rem;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.sim-search-input {
+  width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  border-radius: 7px;
+  padding: 0.45rem 0.75rem 0.45rem 2.15rem;
+  font-family: inherit;
+  font-size: 0.82rem;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.sim-search-input:focus {
+  border-color: var(--brand-accent);
+}
+
+.sim-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.sim-filter-chip {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 0.32rem 0.65rem;
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sim-filter-chip:hover {
+  border-color: var(--border-light);
+  color: var(--text-primary);
+}
+
+.sim-filter-chip.active {
+  background: rgba(249, 115, 22, 0.16);
+  border-color: var(--brand-accent);
+  color: var(--brand-accent);
+}
+
+.sim-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand-accent);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.sim-row--selected td {
+  background: rgba(249, 115, 22, 0.08) !important;
+}
+
+.spin {
+  animation: sim-spin 1s linear infinite;
+}
+
+@keyframes sim-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
